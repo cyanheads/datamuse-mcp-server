@@ -1,6 +1,6 @@
 # datamuse-mcp-server - Directory Structure
 
-Generated on: 2026-11-21 16:52:18
+Generated on: 2026-12-23 20:21:07
 
 ```text
 datamuse-mcp-server/
@@ -27,6 +27,7 @@ datamuse-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
+│   ├── 0.4.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -187,6 +188,7 @@ datamuse-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

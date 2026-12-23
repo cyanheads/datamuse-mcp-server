@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-23 · ⚠️ Breaking
+
+Drop the 64,000-byte search page cut (removing truncated), clarify spelling-only context-hint filtering, and add opt-in usage reporting
+
 ## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-11-21
 
 Spanish word lookup and a Datamuse search guide

@@ -6,7 +6,7 @@
     "url": "https://github.com/cyanheads/datamuse-mcp-server",
     "source": "github"
   },
-  "version": "0.3.0",
+  "version": "0.4.0",
   "remotes": [{ "type": "streamable-http", "url": "https://datamuse.caseyjhand.com/mcp" }],
   "packages": [
     {
@@ -14,7 +14,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/datamuse-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "environmentVariables": [
         {
           "name": "MCP_LOG_LEVEL",
@@ -33,7 +33,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/datamuse-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "environmentVariables": [
         {
           "name": "MCP_TRANSPORT_TYPE",
