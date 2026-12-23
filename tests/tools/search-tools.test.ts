@@ -71,6 +71,8 @@ for (const { tool, input } of tools) {
           limitReached: count === limit,
           effectiveQuery: { limit, include_definitions: false, vocabulary: 'en', metadata: 'psf' },
         });
+        expect(dataOf(result)).not.toHaveProperty('truncated');
+        expect(textOf(result)).not.toContain('truncated:');
         expect(fences(result)).toContainEqual({ words });
         expect(fences(result)).toContainEqual(dataOf(result).effectiveQuery);
         const notice = dataOf(result).notice;
@@ -149,15 +151,16 @@ for (const { tool, input } of tools) {
       expect(dataOf(last)).toMatchObject({
         words: [words[999]],
         returnedCount: 1,
-        truncated: false,
       });
+      expect(dataOf(last)).not.toHaveProperty('truncated');
       expect(dataOf(last).nextOffset).toBeUndefined();
       expect(dataOf(last).notice).toEqual(expect.stringContaining('API result ceiling'));
       fakeJson(words.slice(0, 5));
       const pending = runToolContract(tool, { ...input, offset: 5 });
       await vi.runAllTimersAsync();
       const past = await pending;
-      expect(dataOf(past)).toMatchObject({ words: [], returnedCount: 0, truncated: false });
+      expect(dataOf(past)).toMatchObject({ words: [], returnedCount: 0 });
+      expect(dataOf(past)).not.toHaveProperty('truncated');
       expect(dataOf(past).nextOffset).toBeUndefined();
       expect(JSON.stringify(past)).not.toMatch(/exhausted|totalCount/);
     });
@@ -171,24 +174,41 @@ for (const { tool, input } of tools) {
       expect(fetch).not.toHaveBeenCalled();
     });
 
-    it('returns a single oversized row intact with disclosure and progress', async () => {
+    it('returns a single row larger than 64,000 bytes intact without truncation or spurious nextOffset', async () => {
+      vi.useFakeTimers();
       const row = {
         word: 'huge',
-        defs: ['n\t' + '<`😀'.repeat(20000)],
+        defs: [`n\t${'<`😀'.repeat(20000)}`],
         future: { nested: [null, true] },
       };
       fakeJson([row]);
-      const result = await runToolContract(tool, input);
-      expect(result.isError).not.toBe(true);
-      expect(dataOf(result)).toMatchObject({
+      const underCap = await runToolContract(tool, input);
+      expect(underCap.isError).not.toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(underCap.structuredContent))).toBeGreaterThan(64000);
+      expect(Buffer.byteLength(JSON.stringify(underCap.content))).toBeGreaterThan(64000);
+      expect(dataOf(underCap)).toMatchObject({
         words: [row],
         returnedCount: 1,
-        truncated: false,
+        limitReached: false,
+      });
+      expect(dataOf(underCap)).not.toHaveProperty('truncated');
+      expect(dataOf(underCap).nextOffset).toBeUndefined();
+      expect(dataOf(underCap).notice).toBeUndefined();
+      expect(fences(underCap)).toContainEqual({ words: [row] });
+
+      const pending = runToolContract(tool, { ...input, limit: 1 });
+      await vi.runAllTimersAsync();
+      const atCap = await pending;
+      expect(atCap.isError).not.toBe(true);
+      expect(dataOf(atCap)).toMatchObject({
+        words: [row],
+        returnedCount: 1,
+        limitReached: true,
         nextOffset: 1,
       });
-      expect(dataOf(result).notice).toEqual(expect.stringContaining('oversized row'));
-      expect(fences(result)).toContainEqual({ words: [row] });
-      expect(textOf(result)).toContain(String(dataOf(result).notice));
+      expect(dataOf(atCap)).not.toHaveProperty('truncated');
+      expect(dataOf(atCap).notice).not.toEqual(expect.stringContaining('oversized'));
+      expect(fences(atCap)).toContainEqual({ words: [row] });
     });
 
     it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
@@ -418,91 +438,117 @@ for (const { tool, input } of tools) {
 }
 
 describe('search query semantics', () => {
-  it('measures exact serialized boundary bytes after metadata and escaping, selecting one prefix for both surfaces', async () => {
-    vi.useFakeTimers();
-    const options = {
-      means_like: '<`😀',
-      include_definitions: true,
-      include_pronunciation: true,
-      include_ipa: true,
-    };
-    const rows = [
-      { word: 'first', tags: ['pron: A1 ', 'ipa_pron:ɑ'] },
-      { word: 'second', defs: [''] },
-    ];
-    fakeJson(rows);
-    const base = await runToolContract(findWordsTool, options);
-    const padding = 64000 - Buffer.byteLength(JSON.stringify(base.content));
-    expect(padding).toBeGreaterThan(0);
-    for (const delta of [-1, 0, 1]) {
-      const words = [rows[0]!, { ...rows[1]!, defs: ['x'.repeat(padding + delta)] }];
-      fakeJson(words);
-      const pending = runToolContract(findWordsTool, options);
-      await vi.runAllTimersAsync();
-      const result = await pending;
-      expect(result.isError).not.toBe(true);
-      expect(Buffer.byteLength(JSON.stringify(result.content))).toBeLessThanOrEqual(64000);
-      expect(Buffer.byteLength(JSON.stringify(result.structuredContent))).toBeLessThanOrEqual(
-        64000,
-      );
-      expect(dataOf(result)).toMatchObject({
-        words: words.slice(0, delta > 0 ? 1 : 2),
-        truncated: delta > 0,
-      });
-      expect(fences(result)).toContainEqual({ words: dataOf(result).words });
-      if (delta <= 0) expect(Buffer.byteLength(JSON.stringify(result.content))).toBe(64000 + delta);
-      else expect(dataOf(result).nextOffset).toBe(1);
-    }
-  });
-
-  it('re-runs changed rankings and walks multiple byte-cut pages to a past-end offset', async () => {
-    vi.useFakeTimers();
-    const words = Array.from({ length: 5 }, (_, index) => ({
+  it('returns all rows up to limit even when serialized surfaces exceed 64,000 bytes', async () => {
+    const words = Array.from({ length: 100 }, (_, index) => ({
       word: String(index),
-      defs: ['<`😀'.repeat(2500)],
+      tags: ['pron: F L AW1 ER0 ', 'ipa_pron:fɫˈaʊɝ'],
+      defs: [`n\t${'large'.repeat(1000)}`],
     }));
-    let upstream = words;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => Response.json(upstream)),
-    );
-    const call = async (offset: number) => {
-      const pending = runToolContract(findWordsTool, { spelled_like: '*', offset, limit: 20 });
-      await vi.runAllTimersAsync();
-      return pending;
-    };
-    const first = await call(0);
-    const next = dataOf(first).nextOffset as number;
-    expect(next).toBe(1);
-    upstream = [words[1]!, words[0]!, ...words.slice(2)];
-    const second = await call(next);
-    expect(dataOf(second).words).toEqual([words[0]]);
-    expect(dataOf(second).notice).toEqual(expect.stringContaining('Rankings may change'));
-    const third = await call(dataOf(second).nextOffset as number);
-    expect(dataOf(third).words).toEqual([words[2]]);
-    const last = await call(4);
-    expect(dataOf(last).words).toEqual([words[4]]);
-    expect(dataOf(last).nextOffset).toBeUndefined();
-    const past = await call(5);
-    expect(dataOf(past)).toMatchObject({ words: [], returnedCount: 0, truncated: false });
-    expect(dataOf(past).nextOffset).toBeUndefined();
-  });
-  it('cuts an existing large definitions call before either serialized surface exceeds 64000 bytes', async () => {
-    fakeJson(
-      Array.from({ length: 100 }, (_, index) => ({
-        word: String(index),
-        defs: ['n\t' + 'large'.repeat(1000)],
-      })),
-    );
+    const fetch = fakeJson(words);
     const result = await runToolContract(findRhymesTool, {
       word: 'day',
       limit: 100,
       include_definitions: true,
+      include_pronunciation: true,
+      include_ipa: true,
     });
     expect(result.isError).not.toBe(true);
-    expect(Buffer.byteLength(JSON.stringify(result.content))).toBeLessThanOrEqual(64000);
-    expect(Buffer.byteLength(JSON.stringify(result.structuredContent))).toBeLessThanOrEqual(64000);
+    expect(Buffer.byteLength(JSON.stringify(result.structuredContent))).toBeGreaterThan(64000);
+    expect(Buffer.byteLength(JSON.stringify(result.content))).toBeGreaterThan(64000);
+    expect(dataOf(result)).toMatchObject({
+      words,
+      returnedCount: 100,
+      limitReached: true,
+      nextOffset: 100,
+    });
+    expect(dataOf(result)).not.toHaveProperty('truncated');
+    expect(fences(result)).toContainEqual({ words });
+    expect(fences(result)).toContainEqual(dataOf(result).effectiveQuery);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
+
+  it('returns a 959-row response under limit 1000 intact without byte truncation', async () => {
+    const words = Array.from({ length: 959 }, (_, index) => ({
+      word: `rhyme-${index}`,
+      score: 1000 - index,
+      numSyllables: 1,
+      tags: ['n', `f:${index}.5`],
+      defs: [`n\tdefinition-${index}-${'<`😀'.repeat(20)}`],
+    }));
+    const fetch = fakeJson(words);
+    const result = await runToolContract(findRhymesTool, {
+      word: 'day',
+      limit: 1000,
+      include_definitions: true,
+    });
+    expect(result.isError).not.toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(result.structuredContent))).toBeGreaterThan(64000);
+    expect(Buffer.byteLength(JSON.stringify(result.content))).toBeGreaterThan(64000);
+    expect(dataOf(result)).toMatchObject({
+      words,
+      returnedCount: 959,
+      limitReached: false,
+    });
+    expect(dataOf(result)).not.toHaveProperty('truncated');
+    expect(dataOf(result).nextOffset).toBeUndefined();
+    expect(dataOf(result).notice).toBeUndefined();
+    expect(fences(result)).toContainEqual({ words });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('walks offset pages by limit without byte cutting and reflects changed upstream rankings', async () => {
+    vi.useFakeTimers();
+    const words = Array.from({ length: 5 }, (_, index) => ({
+      word: String(index),
+      defs: [`n\t${'<`😀'.repeat(2500)}`],
+    }));
+    let upstream = words;
+    const fetch = vi.fn(async (_input: Parameters<typeof globalThis.fetch>[0]) =>
+      Response.json(upstream),
+    );
+    vi.stubGlobal('fetch', fetch);
+    const call = async (offset: number) => {
+      const pending = runToolContract(findWordsTool, { spelled_like: '*', offset, limit: 2 });
+      await vi.runAllTimersAsync();
+      return pending;
+    };
+    const first = await call(0);
+    expect(Buffer.byteLength(JSON.stringify(first.content))).toBeGreaterThan(20000);
+    expect(dataOf(first)).toMatchObject({
+      words: words.slice(0, 2),
+      returnedCount: 2,
+      limitReached: true,
+      nextOffset: 2,
+    });
+    expect(dataOf(first)).not.toHaveProperty('truncated');
+    expect(dataOf(first).notice).toEqual(expect.stringContaining('Rankings may change'));
+    upstream = [words[0]!, words[1]!, words[3]!, words[2]!, words[4]!];
+    const second = await call(2);
+    expect(dataOf(second)).toMatchObject({
+      words: [words[3], words[2]],
+      returnedCount: 2,
+      limitReached: true,
+      nextOffset: 4,
+    });
+    expect(dataOf(second)).not.toHaveProperty('truncated');
+    expect(new URL(String(fetch.mock.calls[1]?.[0])).searchParams.get('max')).toBe('4');
+    const last = await call(4);
+    expect(dataOf(last)).toMatchObject({
+      words: [words[4]],
+      returnedCount: 1,
+      limitReached: false,
+    });
+    expect(dataOf(last)).not.toHaveProperty('truncated');
+    expect(dataOf(last).nextOffset).toBeUndefined();
+    const past = await call(5);
+    expect(dataOf(past)).toMatchObject({ words: [], returnedCount: 0, limitReached: false });
+    expect(dataOf(past)).not.toHaveProperty('truncated');
+    expect(dataOf(past).nextOffset).toBeUndefined();
+    expect(dataOf(past).notice).toEqual(
+      expect.stringContaining('No rows were returned at this offset'),
+    );
+  });
+
   it.each([
     { tool: findRhymesTool, input: { word: 'ice cream', rhyme_type: 'exact' as const } },
     { tool: findRhymesTool, input: { word: 'ice cream', rhyme_type: 'near' as const } },
@@ -524,40 +570,164 @@ describe('search query semantics', () => {
       expect(dataOf(result).notice).toEqual(expect.stringContaining('final word'));
   });
 
-  it('bounds whole rows on each assembled surface and advances through byte-cut pages', async () => {
-    vi.useFakeTimers();
-    const words = Array.from({ length: 20 }, (_, index) => ({
-      word: String(index),
-      tags: ['pron: F L AW1 ER0 ', 'ipa_pron:fɫˈaʊɝ'],
-      defs: ['n\t' + '<`😀\\"\n'.repeat(400)],
-    }));
-    const fetch = fakeJson(words);
-    const first = await runToolContract(findRhymesTool, {
-      word: 'day',
-      limit: 20,
-      include_pronunciation: true,
-      include_ipa: true,
-    });
-    expect(first.isError).not.toBe(true);
-    expect(Buffer.byteLength(JSON.stringify(first.structuredContent))).toBeLessThanOrEqual(64000);
-    expect(Buffer.byteLength(JSON.stringify(first.content))).toBeLessThanOrEqual(64000);
-    const count = dataOf(first).returnedCount as number;
-    expect(count).toBeGreaterThan(0);
-    expect(count).toBeLessThan(20);
-    expect(dataOf(first)).toMatchObject({
-      truncated: true,
-      nextOffset: count,
-      words: words.slice(0, count),
-    });
-    expect(fences(first)).toContainEqual({ words: words.slice(0, count) });
-    const pending = runToolContract(findRhymesTool, { word: 'day', limit: 20, offset: count });
-    await vi.runAllTimersAsync();
-    const second = await pending;
-    expect(dataOf(second).words).toEqual(
-      words.slice(count, count + (dataOf(second).returnedCount as number)),
+  describe('spelling-only queries with context hints', () => {
+    // Live response captured 2026-12-23 from https://api.datamuse.com/words?sp=w????&lc=drink&max=20&md=psf
+    const liveDrinkMatches = [
+      { word: 'water', score: 9976, numSyllables: 2, tags: ['n', 'v', 'f:278.163521'] },
+      { word: 'which', score: 3116, numSyllables: 1, tags: ['N', 'f:1900.917390'] },
+      { word: 'while', score: 3094, numSyllables: 1, tags: ['n', 'v', 'f:50.449541'] },
+      { word: 'would', score: 2211, numSyllables: 1, tags: ['v', 'n', 'f:18.132686'] },
+    ];
+
+    it.each([
+      { label: 'right_context', input: { spelled_like: 's?????', right_context: 'cream' } },
+      { label: 'left_context', input: { spelled_like: 'w????', left_context: 'drink' } },
+      {
+        label: 'both context hints',
+        input: { spelled_like: 's?????', left_context: 'ice', right_context: 'cream' },
+      },
+      {
+        label: 'Spanish broad pattern',
+        input: { spelled_like: 'c*', left_context: 'la', vocabulary: 'es' as const },
+      },
+      {
+        label: 'blank optional constraints',
+        input: {
+          spelled_like: 's?????',
+          right_context: 'cream',
+          means_like: ' ',
+          sounds_like: '\t',
+          relations: [],
+        },
+      },
+    ])(
+      'replaces the empty-result notice for spelling-only + $label at offset 0',
+      async ({ input }) => {
+        const fetch = fakeJson([]);
+        const result = await runToolContract(findWordsTool, input);
+        expect(result.isError).not.toBe(true);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        const notice = String(dataOf(result).notice);
+        expect(notice).toContain('may filter broad spelling-only queries');
+        expect(notice).toContain('without context hints');
+        expect(notice).toContain("topic='combinations'");
+        expect(notice).not.toContain('fewer hard constraints');
+        expect(notice.match(/may filter broad spelling-only queries/g)).toHaveLength(1);
+        expect(textOf(result)).toContain(notice);
+      },
     );
-    expect(new URL(String(fetch.mock.calls[1]?.[0])).searchParams.get('max')).toBe(
-      String(count + 20),
+
+    it('emits the calibrated context-hint notice on non-empty spelling-only results', async () => {
+      const fetch = fakeJson(liveDrinkMatches);
+      const result = await runToolContract(findWordsTool, {
+        spelled_like: 'w????',
+        left_context: 'drink',
+      });
+      expect(result.isError).not.toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(dataOf(result)).toMatchObject({
+        words: liveDrinkMatches,
+        returnedCount: 4,
+        limitReached: false,
+      });
+      const notice = String(dataOf(result).notice);
+      expect(notice).toContain('may filter broad spelling-only queries');
+      expect(notice).toContain('without context hints');
+      expect(fences(result)).toContainEqual({ words: liveDrinkMatches });
+      expect(textOf(result)).toContain(notice);
+    });
+
+    it('composes the context-hint caveat with cap, offset, and ceiling notices without duplication', async () => {
+      vi.useFakeTimers();
+      const fetch = fakeJson(liveDrinkMatches);
+      const atCap = await runToolContract(findWordsTool, {
+        spelled_like: 'w????',
+        left_context: 'drink',
+        limit: 2,
+      });
+      expect(dataOf(atCap)).toMatchObject({ returnedCount: 2, limitReached: true, nextOffset: 2 });
+      const atCapNotice = String(dataOf(atCap).notice);
+      expect(atCapNotice).toContain('requested result limit was reached');
+      expect(atCapNotice).toContain('nextOffset');
+      expect(atCapNotice.match(/may filter broad spelling-only queries/g)).toHaveLength(1);
+
+      const emptyOffsetPending = runToolContract(findWordsTool, {
+        spelled_like: 'w????',
+        left_context: 'drink',
+        offset: 10,
+      });
+      await vi.runAllTimersAsync();
+      const emptyOffset = await emptyOffsetPending;
+      const emptyOffsetNotice = String(dataOf(emptyOffset).notice);
+      expect(emptyOffsetNotice).toContain('No rows were returned at this offset.');
+      expect(emptyOffsetNotice.match(/may filter broad spelling-only queries/g)).toHaveLength(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      const ceilingRows = Array.from({ length: 1000 }, (_, index) => ({ word: `w${index}` }));
+      const ceilingFetch = fakeJson(ceilingRows);
+      const ceilingPending = runToolContract(findWordsTool, {
+        spelled_like: 'c*',
+        left_context: 'la',
+        vocabulary: 'es',
+        limit: 1500,
+      });
+      await vi.runAllTimersAsync();
+      const ceiling = await ceilingPending;
+      const ceilingNotice = String(dataOf(ceiling).notice);
+      expect(ceilingNotice).toContain('API result ceiling of 1000');
+      expect(ceilingNotice).toContain('clamped to an effective limit of 1000');
+      expect(ceilingNotice.match(/may filter broad spelling-only queries/g)).toHaveLength(1);
+      expect(ceilingFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { label: 'topics only', input: { spelled_like: 's?????', topics: ['food'] } },
+      {
+        label: 'blank context hints',
+        input: { spelled_like: 's?????', left_context: ' ', right_context: '' },
+      },
+      {
+        label: 'spelled_like + means_like + right_context',
+        input: { spelled_like: 's?????', means_like: 'cold', right_context: 'cream' },
+      },
+      {
+        label: 'spelled_like + sounds_like + left_context',
+        input: { spelled_like: 'w????', sounds_like: 'water', left_context: 'drink' },
+      },
+      {
+        label: 'spelled_like + relations + left_context',
+        input: {
+          spelled_like: 'w????',
+          relations: [{ relation: 'exact_rhyme' as const, word: 'daughter' }],
+          left_context: 'drink',
+        },
+      },
+      { label: 'means_like + left_context', input: { means_like: 'ocean', left_context: 'deep' } },
+      {
+        label: 'sounds_like + right_context',
+        input: { sounds_like: 'water', right_context: 'cold' },
+      },
+      {
+        label: 'relations + left_context',
+        input: {
+          relations: [{ relation: 'synonyms' as const, word: 'cold' }],
+          left_context: 'very',
+        },
+      },
+    ])(
+      'omits the context-hint filtering notice for $label (empty and non-empty)',
+      async ({ input }) => {
+        vi.useFakeTimers();
+        fakeJson([]);
+        const empty = await runToolContract(findWordsTool, input);
+        expect(String(dataOf(empty).notice ?? '')).not.toContain('broad spelling-only');
+
+        fakeJson([{ word: 'water' }]);
+        const nonemptyPending = runToolContract(findWordsTool, input);
+        await vi.runAllTimersAsync();
+        const nonempty = await nonemptyPending;
+        expect(dataOf(nonempty).notice).toBeUndefined();
+      },
     );
   });
 

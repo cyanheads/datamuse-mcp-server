@@ -46,11 +46,6 @@ export const searchEnrichment = {
   limitReached: z
     .boolean()
     .describe('Whether the returned count equals the requested cap; more matches may exist.'),
-  truncated: z
-    .boolean()
-    .describe(
-      'Whether complete rows were omitted locally by the byte budget; not upstream exhaustion.',
-    ),
   nextOffset: z
     .number()
     .int()
@@ -58,44 +53,18 @@ export const searchEnrichment = {
     .max(999)
     .optional()
     .describe(
-      'Best-effort next row index within the API ceiling, when a byte cut or reached fetch cap permits navigation; not a stable cursor.',
+      'Best-effort next row index within the API ceiling, when a full page ends below index 1000; not a stable cursor.',
     ),
-  notice: z.string().optional().describe('Server-authored empty-result or result-cap guidance.'),
+  notice: z
+    .string()
+    .optional()
+    .describe('Server-authored empty-result, result-cap, or context-hint guidance.'),
 };
 
 /** Lossless structured-query rendering on the text surface. */
 export const searchEnrichmentTrailer = {
   effectiveQuery: { render: (value: unknown) => renderJson(value, 'Datamuse effective query') },
 };
-
-/** Construct complete context with honest cap and empty-result guidance. */
-export function searchContext(
-  query: DatamuseQuery,
-  count: number,
-  tool: SearchToolName,
-  emptyNotice: string,
-  selected: Record<string, string> = {},
-) {
-  const effectiveQuery = {
-    ...query,
-    offset: query.offset ?? 0,
-    ...selected,
-    ...metadataOptions(query),
-  };
-  const limitReached = count === query.limit;
-  let notice =
-    count === 0
-      ? emptyNotice
-      : limitReached
-        ? query.limit === 1000
-          ? 'The API result ceiling of 1000 was reached; more matches may exist, but no continuation beyond index 999 is available. Refine constraints with datamuse_find_words.'
-          : `The requested result limit was reached; more matches may exist. Re-run ${tool} with a larger limit, up to 1000, or refine constraints with datamuse_find_words.`
-        : undefined;
-  if (count === 0 && query.relations?.some(({ word }) => word.trim().split(/\s/u).length > 1)) {
-    notice = `No words matched the effective query. Phrase relations may have limited coverage. Try datamuse_find_words with means_like or sounds_like set to the phrase.${tool === 'datamuse_find_rhymes' ? ' For rhymes, explicitly try the final word as the target.' : ''} Inputs are not split or rewritten automatically.`;
-  }
-  return { effectiveQuery, returnedCount: count, limitReached, ...(notice ? { notice } : {}) };
-}
 
 /** Normalize bounded search controls before arithmetic or network construction. */
 export function searchControls(input: {
@@ -115,94 +84,74 @@ export function searchControls(input: {
   };
 }
 
-/** Render the domain block identically for formatting and byte accounting. */
+/** Render the domain block identically for formatting and wire parity. */
 export function searchContent(result: { words: WordResult[] }) {
   return [{ type: 'text' as const, text: renderJson(result, 'Datamuse upstream word data') }];
 }
 
-/** Select one complete prefix against both final serialized surfaces, including enrichment. */
+/** Select one complete page within the upstream ceiling and build search enrichment. */
 export function selectSearchPage(
   query: DatamuseQuery,
   upstream: WordResult[],
   tool: SearchToolName,
   emptyNotice: string,
   selected: Record<string, string> = {},
+  extraNotice?: string,
 ) {
   const offset = query.offset ?? 0;
   const limit = Math.min(1000, query.limit);
   const fetchedCap = Math.min(1000, offset + limit);
-  const available = upstream.slice(offset, fetchedCap);
-  const context = (count: number, oversized = false) => {
-    const truncated = count < available.length;
-    const next = offset + count;
-    const base = searchContext(query, count, tool, emptyNotice, selected);
-    const notices: string[] = [];
-    if (count === 0 && offset > 0)
-      notices.push(
-        'No rows were returned at this offset. Re-run with offset=0 or refine constraints; a short page does not establish exhaustion.',
-      );
-    else if (count === 0 && base.notice) notices.push(base.notice);
-    else if (upstream.length >= 1000)
-      notices.push(
-        'The API result ceiling of 1000 was reached; more matches may exist, but no continuation beyond index 999 is available. Refine constraints with datamuse_find_words.',
-      );
-    else if (count === limit && base.notice) notices.push(base.notice);
-    if (query.requestedLimit !== undefined)
-      notices.push('The requested limit was clamped to an effective limit of 1000.');
-    if (truncated)
-      notices.push('The 64,000-byte budget per serialized surface cut complete rows locally.');
-    if (oversized)
-      notices.push(
-        'One oversized row is returned intact; the 64,000-byte budget is a soft bound for this row.',
-      );
-    const nextOffset =
-      count > 0 && next < 1000 && (truncated || oversized || upstream.length >= fetchedCap)
-        ? next
-        : undefined;
-    if (nextOffset !== undefined)
-      notices.push(
-        'Re-run with nextOffset as offset for best-effort navigation. Rankings may change; this is not a snapshot and a short page does not establish exhaustion.',
-      );
-    const { notice: _notice, ...rest } = base;
-    return {
-      ...rest,
-      truncated,
+  const words = upstream.slice(offset, fetchedCap);
+  const count = words.length;
+  const effectiveQuery = {
+    ...query,
+    offset,
+    ...selected,
+    ...metadataOptions(query),
+  };
+  const limitReached = count === limit;
+  const notices: string[] = [];
+  if (count === 0 && offset > 0) {
+    notices.push(
+      'No rows were returned at this offset. Re-run with offset=0 or refine constraints; a short page does not establish exhaustion.',
+    );
+  } else if (count === 0) {
+    const phraseRelation = query.relations?.some(({ word }) => word.trim().split(/\s/u).length > 1);
+    notices.push(
+      phraseRelation
+        ? `No words matched the effective query. Phrase relations may have limited coverage. Try datamuse_find_words with means_like or sounds_like set to the phrase.${tool === 'datamuse_find_rhymes' ? ' For rhymes, explicitly try the final word as the target.' : ''} Inputs are not split or rewritten automatically.`
+        : emptyNotice,
+    );
+  } else if (upstream.length >= 1000) {
+    notices.push(
+      'The API result ceiling of 1000 was reached; more matches may exist, but no continuation beyond index 999 is available. Refine constraints with datamuse_find_words.',
+    );
+  } else if (limitReached) {
+    notices.push(
+      `The requested result limit was reached; more matches may exist. Re-run ${tool} with a larger limit, up to 1000, or refine constraints with datamuse_find_words.`,
+    );
+  }
+  if (query.requestedLimit !== undefined) {
+    notices.push('The requested limit was clamped to an effective limit of 1000.');
+  }
+  const next = offset + count;
+  const nextOffset = count > 0 && next < 1000 && upstream.length >= fetchedCap ? next : undefined;
+  if (nextOffset !== undefined) {
+    notices.push(
+      'Re-run with nextOffset as offset for best-effort navigation. Rankings may change; this is not a snapshot and a short page does not establish exhaustion.',
+    );
+  }
+  if (extraNotice && !(count === 0 && offset === 0)) {
+    notices.push(extraNotice);
+  }
+  return {
+    result: { words },
+    enrichment: {
+      effectiveQuery,
+      returnedCount: count,
+      limitReached,
       ...(nextOffset === undefined ? {} : { nextOffset }),
       ...(notices.length ? { notice: notices.join(' ') } : {}),
-    };
+    },
   };
-  const fits = (count: number) => {
-    const domain = { words: available.slice(0, count) };
-    const enrichment = context(count);
-    const trailer = Object.entries(enrichment)
-      .map(([key, value]) =>
-        key === 'effectiveQuery'
-          ? renderJson(value, 'Datamuse effective query')
-          : `**${key}:** ${String(value)}`,
-      )
-      .join('\n');
-    const content = [...searchContent(domain), { type: 'text', text: `\n\n${trailer}` }];
-    return (
-      Buffer.byteLength(JSON.stringify({ ...domain, ...enrichment })) <= 64000 &&
-      Buffer.byteLength(JSON.stringify(content)) <= 64000
-    );
-  };
-  let count = available.length;
-  let oversized = false;
-  if (count > 0 && !fits(count)) {
-    // Partial prefixes include a longer disclosure than the uncut result.
-    let low = 1;
-    let high = count - 1;
-    let best = 0;
-    while (low <= high) {
-      const mid = Math.floor((low + high) / 2);
-      if (fits(mid)) {
-        best = mid;
-        low = mid + 1;
-      } else high = mid - 1;
-    }
-    count = Math.max(1, best);
-    oversized = best === 0;
-  }
-  return { result: { words: available.slice(0, count) }, enrichment: context(count, oversized) };
 }

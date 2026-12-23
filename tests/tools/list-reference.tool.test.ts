@@ -58,7 +58,11 @@ describe('datamuse_list_reference', () => {
       expect(data.sections[2]?.text).toContain(pattern);
     expect(data.sections[2]?.text).toContain('including y');
     expect(data.sections[2]?.text).toContain('neither requires every listed letter');
-    expect(data.sections[3]?.text).toContain('64,000-byte budget');
+    expect(data.sections[2]?.text).toContain('topics influence ordering only');
+    expect(data.sections[2]?.text).toContain('may filter broad spelling-only queries');
+    expect(data.sections[3]?.text).not.toContain('64,000');
+    expect(data.sections[3]?.text).not.toContain('truncated');
+    expect(data.sections[3]?.text).toContain('limit is the only page boundary');
   });
 
   it('explains how to interpret raw query echo tags', async () => {

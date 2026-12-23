@@ -22,7 +22,7 @@ import {
 /** Find English synonyms, antonyms, broader categories, or narrower kinds of a word. */
 export const findSynonymsTool = tool('datamuse_find_synonyms', {
   description:
-    'Find English synonyms, antonyms, broader categories, or narrower kinds of a word. Broader returns direct hypernyms and narrower returns direct hyponyms. Preserve Datamuse ranking; frequency metadata does not determine ordering. Empty results succeed; best-effort offsets re-run the query under a whole-row byte budget.',
+    'Find English synonyms, antonyms, broader categories, or narrower kinds of a word. Broader returns direct hypernyms and narrower returns direct hyponyms. Preserve Datamuse ranking; frequency metadata does not determine ordering. Empty results succeed; best-effort offsets re-run the query without stable rankings or totals.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({

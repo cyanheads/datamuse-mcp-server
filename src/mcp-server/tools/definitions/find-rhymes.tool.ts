@@ -25,7 +25,7 @@ import {
 /** Find exact or near English rhymes, optionally constrained by meaning and spelling. */
 export const findRhymesTool = tool('datamuse_find_rhymes', {
   description:
-    'Find exact or near English rhymes, optionally constrained by meaning and spelling. Exact and near describe Datamuse relations, not poetic suitability. Empty results succeed. Whole-row byte budgets and best-effort offsets preserve upstream order; rankings may change between calls.',
+    'Find exact or near English rhymes, optionally constrained by meaning and spelling. Exact and near describe Datamuse relations, not poetic suitability. Empty results succeed. Best-effort offsets preserve upstream order; rankings may change between calls.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({

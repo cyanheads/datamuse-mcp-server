@@ -27,7 +27,7 @@ import {
 /** Find words by combined meaning, sound, spelling, and named lexical relations. */
 export const findWordsTool = tool('datamuse_find_words', {
   description:
-    'Find words by combined meaning, sound, spelling, and named lexical relations. Supply at least one hard constraint; relations form a conjunction, including repeated entries. Context and topics only affect ordering and require single words. Spanish supports meaning, sound, and spelling; relations require English. Empty results succeed; byte budgets select whole rows and offsets re-run the query without stable rankings or totals.',
+    'Find words by combined meaning, sound, spelling, and named lexical relations. Supply at least one hard constraint; relations form a conjunction, including repeated entries. Single-word topics only affect ordering; single-word left_context and right_context reorder results with other hard constraints and may filter broad spelling-only queries. Spanish supports meaning, sound, and spelling; relations require English. Empty results succeed; best-effort offsets re-run the query without stable rankings or totals.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
@@ -69,14 +69,14 @@ export const findWordsTool = tool('datamuse_find_words', {
         .max(200)
         .optional()
         .describe(
-          'Single word preceding a result as an ordering hint, not an adjacency filter; blank means unset.',
+          'Single word preceding a result: reorders results with other hard constraints, may filter broad spelling-only queries to words observed after it; blank means unset.',
         ),
       right_context: z
         .string()
         .max(200)
         .optional()
         .describe(
-          'Single word following a result as an ordering hint, not an adjacency filter; blank means unset.',
+          'Single word following a result: reorders results with other hard constraints, may filter broad spelling-only queries to words observed before it; blank means unset.',
         ),
       vocabulary: vocabularySchema
         .default('en')
@@ -229,11 +229,26 @@ export const findWordsTool = tool('datamuse_find_words', {
     if (query.vocabulary === 'es' && query.relations?.length)
       throw ctx.fail('unsupported_vocabulary_relation');
     const result = await getDatamuseService().search(query, ctx, 'datamuse_find_words');
+    const spellingOnlyWithContext = Boolean(
+      query.spelled_like &&
+        !query.means_like &&
+        !query.sounds_like &&
+        !query.relations?.length &&
+        (query.left_context || query.right_context),
+    );
+    const emptyNotice = spellingOnlyWithContext
+      ? "No words matched the effective query. Datamuse may filter broad spelling-only queries when left_context or right_context is set. Re-run datamuse_find_words without context hints or adjust spelled_like; datamuse_list_reference with topic='combinations' explains alternatives."
+      : "No words matched the effective query. Re-run datamuse_find_words with fewer hard constraints or a broader spelled_like pattern; datamuse_list_reference with topic='combinations' explains alternatives.";
+    const contextNotice = spellingOnlyWithContext
+      ? 'Datamuse may filter broad spelling-only queries when left_context or right_context is set. Re-run datamuse_find_words without context hints to drop that filter.'
+      : undefined;
     const page = selectSearchPage(
       query,
       result.words,
       'datamuse_find_words',
-      "No words matched the effective query. Re-run datamuse_find_words with fewer hard constraints or a broader spelled_like pattern; datamuse_list_reference with topic='combinations' explains alternatives.",
+      emptyNotice,
+      {},
+      contextNotice,
     );
     ctx.enrich(page.enrichment);
     return page.result;

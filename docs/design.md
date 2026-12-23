@@ -6,7 +6,7 @@
 |:--|:--|:--|
 | `datamuse_find_rhymes` | Find exact or near rhymes, optionally constrained by meaning and spelling. Return available syllable counts, parts of speech, and frequency metadata. | `word`, `rhyme_type`, `means_like`, `spelled_like`, `limit` |
 | `datamuse_find_synonyms` | Find synonyms, antonyms, broader terms, or narrower terms. Preserve Datamuse's ranking and return available lexical metadata. | `word`, `relation`, `limit` |
-| `datamuse_find_words` | Find words by combined meaning, sound, spelling, and lexical relations. Context and topic hints affect ordering rather than guaranteeing adjacency. | Named constraints, `relations`, context hints, `vocabulary`, `limit` |
+| `datamuse_find_words` | Find words by combined meaning, sound, spelling, and lexical relations. Topics affect ordering only; context hints reorder with other hard constraints and may filter broad spelling-only queries. | Named constraints, `relations`, context hints, `vocabulary`, `limit` |
 | `datamuse_list_reference` | Explain supported relations, metadata, query combinations, and service limitations. | `topic` |
 | `datamuse_get_word_info` | Look up metadata for supplied spellings without substituting corrections. | `words`, `vocabulary`, definition/pronunciation flags |
 
@@ -67,19 +67,18 @@ Declare success context in `enrichment`, disjoint from `words`:
 | `effectiveQuery` | Yes | Structured normalized inputs, resolved defaults, vocabulary, selected relation(s), metadata flags, and limit; no private request headers |
 | `returnedCount` | Yes | Exactly `words.length`; not a total-match estimate |
 | `limitReached` | Yes | `returnedCount === limit`; means more results may exist, never that they do |
-| `truncated` | Yes | Complete rows omitted locally by the byte budget, independently of the API cap |
-| `nextOffset` | No | `offset+returnedCount` when more rows were cut or a fetch cap reached, and index remains below 1000; oversized rows also advance |
-| `notice` | No | Empty-result recovery or cap disclosure |
+| `nextOffset` | No | `offset+returnedCount` when a full page ends below index 1000 |
+| `notice` | No | Empty-result recovery, cap disclosure, or context-hint caveat |
 
 Use complete compact lossless JSON serialization for domain `format()` and structured-query enrichment rendering. Serialize with `JSON.stringify(value)`, then replace each literal backtick with the JSON escape `\u0060` and each literal `<` with `\u003c`. Wrap that encoded text in a fixed, unindented triple-backtick `json` fence, preceded by a server-authored label identifying upstream data. Parsing the code-block text recovers every original value, including tabs, CR/LF, Markdown delimiters, and unknown properties. Supply a custom `enrichmentTrailer.render` for `effectiveQuery` using the same encoding; scalar notices contain only server-authored text. Use the same serializer for static reference output.
 
-`selectSearchPage` chooses one whole-row prefix for both surfaces under 64,000 UTF-8 bytes each, measured after JSON serialization of `structuredContent` and `content[]`, including enrichment, JSON escaping, labels, and continuation notices. Binary search over at most 1000 rows bounds repeated serialization; no cache or snapshot machinery is needed. The budget predicate mirrors the framework's plain scalar trailer and custom query renderer; exact-boundary contract tests use actual assembled framework output. If the first row cannot fit, return it intact with an oversized-row soft-bound notice and offset progress. Never split fields or strings. A byte cut sets `truncated`; the upstream API-cap notice is separate. Re-running with `nextOffset` is best-effort: rankings may change and duplicate/gap-free traversal is not promised.
+`selectSearchPage` slices `[offset, min(1000, offset+limit))` without a local byte cap. `limit` (default 20, clamped to 1000) is the only page boundary; response weight stays controlled by `limit` and opt-in `include_definitions`, `include_pronunciation`, and `include_ipa` flags. Never split fields or strings. Re-running with `nextOffset` is best-effort: rankings may change and duplicate/gap-free traversal is not promised.
 
-Full response: preserve every selected row and metadata field. Sparse response: missing metadata remains absent. A short response does not establish exhaustion. Empty response: `{ words: [] }`, `returnedCount: 0`, `limitReached: false`, `truncated: false`, effective query and recovery notice; no next offset. Malformed/truncated JSON, a non-array root, or one malformed row fails the whole query; do not turn malformed data into partial success. The byte budget is applied only after validation.
+Full response: preserve every selected row and metadata field. Sparse response: missing metadata remains absent. A short response does not establish exhaustion. Empty response: `{ words: [] }`, `returnedCount: 0`, `limitReached: false`, effective query and recovery notice; no next offset. Malformed/truncated JSON, a non-array root, or one malformed row fails the whole query; do not turn malformed data into partial success.
 
-When the limit is reached below 1000, name the actual tool in: “The requested result limit was reached; more matches may exist. Re-run <tool> with a larger limit, up to 1000, or refine constraints with datamuse_find_words.” When the fetched response reaches 1000, disclose the API ceiling and no continuation beyond index 999; byte-cut pages can still navigate within that ceiling. Never suggest raising a limit already at its ceiling.
+When the limit is reached below 1000, name the actual tool in: “The requested result limit was reached; more matches may exist. Re-run <tool> with a larger limit, up to 1000, or refine constraints with datamuse_find_words.” When the fetched response reaches 1000, disclose the API ceiling and no continuation beyond index 999. Never suggest raising a limit already at its ceiling.
 
-The three search tools keep the linter's scoped `truncationAllowlist`: truncation metadata is declared in their shared enrichment block, while the linter examines domain output. `truncated` describes only a local byte cut, never fabricated upstream totals. Contract tests cover empty, under-cap, capped, exact-byte-boundary, oversized, and offset-ceiling responses.
+`nextOffset` in `searchEnrichment` satisfies `capped-list-no-truncation`, so `devcheck.config.json` keeps `lint.truncationAllowlist` empty (`[]`). Contract tests cover empty, under-cap, capped, >64,000-byte uncut payloads, and offset-ceiling responses.
 
 ## Tools — detail
 
@@ -116,7 +115,7 @@ Errors: shared network contracts; no additional domain error.
 | `sounds_like` | Optional string | `sl`; unfamiliar spellings use upstream pronunciation guesses |
 | `relations` | Optional array, at most 14 entries | Each strict `{ relation, word }` maps to its allowlisted `rel_*`; conjunction, not union. The entry cap bounds request size, not relation coverage: all 15 relation enums below are accepted, and repeats count toward 14. |
 | `topics` | Optional array of at most 5 nonblank single words | `topics`, comma joined; topic bias only |
-| `left_context`, `right_context` | Optional single-word strings | `lc`, `rc`; ordering hints only, no adjacency filter |
+| `left_context`, `right_context` | Optional single-word strings | `lc`, `rc`; reorder with other hard constraints, may filter broad spelling-only queries (English and Spanish) to words observed beside the hint |
 | `vocabulary` | `en` (default), `es` | Omit `v` for `en`, `v=es` for Spanish |
 | `limit`, `include_definitions` | Shared | `max`, `md` |
 
@@ -136,7 +135,7 @@ Errors: shared network contracts; no additional domain error.
 
 Require at least one meaningful hard constraint (`means_like`, `sounds_like`, `spelled_like`, or nonempty `relations`). Context/topic hints alone are not a word-finding constraint. Accept any combination of supported hard constraints, including multiple relation entries; never locally infer that a conjunction is impossible. Relations with `vocabulary='es'` fail before network I/O because documented relation support is English only. Nonblank context/topic values containing whitespace or comma separators reject with the contract below rather than silently splitting an intended phrase; empty `topics` entries are omitted before the five-word bound is evaluated.
 
-Output: shared contract. Empty notice: “No words matched the effective query. Re-run datamuse_find_words with fewer hard constraints or a broader spelled_like pattern; datamuse_list_reference with topic='combinations' explains alternatives.” Do not suggest removing an ordering hint as though it were a filter.
+Output: shared contract. Empty notice at `offset === 0`: when `spelled_like` is the only hard constraint and `left_context` or `right_context` is set, explain that Datamuse may filter broad spelling-only queries when context hints are set and advise re-running without them or adjusting `spelled_like`; otherwise use “No words matched the effective query. Re-run datamuse_find_words with fewer hard constraints or a broader spelled_like pattern; datamuse_list_reference with topic='combinations' explains alternatives.” On non-empty responses or `offset > 0` for spelling-only queries with `left_context` or `right_context`, append the calibrated caveat notice without duplicating it. Do not suggest removing `topics` or context hints combined with other hard constraints as though they were filters.
 
 Additional errors:
 
@@ -152,13 +151,13 @@ Accept 1–100 nonblank `words`, each at most 200 characters, plus the shared de
 
 Return the resolved `vocabulary` and `outcomes` with one indexed entry per input. Success carries `index`, trimmed `input`, `status='success'`, and complete raw `row`. Require the `query` tag and equality after Unicode lowercase on input and upstream word; preserve case separately (`Ice Cream` → raw `ice cream`) and never normalize punctuation, accents or interior whitespace. Missing or mismatched echoes produce `status='failure'`, `reason='missing_query_echo'`, and recovery. Malformed responses and ordinary upstream failures produce a sanitized failure reason/recovery and allow later entries to run. `status='unprocessed'` uses `processing_cap` for indices ten onward or `deadline_exceeded` for unfinished eligible entries. Caller cancellation propagates the framework cancellation error and stops dispatch.
 
-Keep complete outcomes identical on both MCP surfaces, without search paging or byte cuts. The separate 100-input bound caps overflow echo text at 20,000 caller characters. Sparse/unknown metadata remains raw. This lookup exists separately from search because a spelling suggestion cannot establish metadata for the supplied spelling.
+Keep complete outcomes identical on both MCP surfaces, without search paging. The separate 100-input bound caps overflow echo text at 20,000 caller characters. Sparse/unknown metadata remains raw. This lookup exists separately from search because a spelling suggestion cannot establish metadata for the supplied spelling.
 
 ### datamuse_list_reference
 
 `topic`: enum `all` (default), `relations`, `metadata`, `combinations`, `limitations`. Return `{ topic, sections: [{ topic, text }] }`, all described and formatted completely with lossless JSON serialization. Bounded static content, no network call or pagination. No declared domain failures; invalid enum input is framework `invalid_arguments`.
 
-Include relation directions, phrase coverage guidance, metadata options and raw tag meanings, ARPAbet stress, frequency units, omitted/guessed metadata, and score caveats. Distinguish a reported zero for the exact form from an absent frequency tag. Treat `spellcor:` as a suggestion that can name an unrelated form. Document the supported upstream OneLook forms, including anagram call `datamuse_find_words` with `spelled_like='//listen'`, `c@t`, `s#@p`, `*+abc`, `b????-e`, and `hipopatamus`. `+letters` restricts and `-letters` excludes; neither requires every listed letter. Describe conjunction, ordering hints, English-only relations, empty success, whole-row byte budgets, best-effort offsets, attribution, and the access transition. Do not claim stable rankings or exhaustive dictionaries.
+Include relation directions, phrase coverage guidance, metadata options and raw tag meanings, ARPAbet stress, frequency units, omitted/guessed metadata, and score caveats. Distinguish a reported zero for the exact form from an absent frequency tag. Treat `spellcor:` as a suggestion that can name an unrelated form. Document the supported upstream OneLook forms, including anagram call `datamuse_find_words` with `spelled_like='//listen'`, `c@t`, `s#@p`, `*+abc`, `b????-e`, and `hipopatamus`. `+letters` restricts and `-letters` excludes; neither requires every listed letter. Describe conjunction, `topics` ordering vs. context-hint filtering on broad spelling-only queries, English-only relations, empty success, `limit` as the only page boundary, best-effort offsets, attribution, and the access transition. Do not claim stable rankings or exhaustive dictionaries.
 
 ## Shared network errors and recovery
 

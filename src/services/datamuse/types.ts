@@ -38,7 +38,7 @@ export const searchInputFields = {
     .min(1)
     .default(20)
     .describe(
-      'Positive safe-integer row limit, default 20; values above 1000 are clamped and disclosed. Whole rows may be cut by the response byte budget.',
+      'Positive safe-integer row limit, default 20; values above 1000 are clamped and disclosed.',
     ),
   offset: z
     .number()
