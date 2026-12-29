@@ -5,15 +5,16 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getDatamuseService } from '../../../services/datamuse/datamuse-service.js';
+import { normalizeLexical } from '../../../services/datamuse/lexical.js';
 import {
   type DatamuseQuery,
   meansLikeSchema,
   relationSchema,
+  relationWordSchema,
   searchInputFields,
   searchOutputSchema,
   spelledLikeSchema,
   vocabularySchema,
-  wordSchema,
 } from '../../../services/datamuse/types.js';
 import {
   optionalText,
@@ -27,12 +28,14 @@ import {
 /** Find words by combined meaning, sound, spelling, and named lexical relations. */
 export const findWordsTool = tool('datamuse_find_words', {
   description:
-    'Find words by combined meaning, sound, spelling, and named lexical relations. Supply at least one hard constraint; relations form a conjunction, including repeated entries. Single-word topics only affect ordering; single-word left_context and right_context reorder results with other hard constraints and may filter broad spelling-only queries. Spanish supports meaning, sound, and spelling; relations require English. Empty results succeed; best-effort offsets re-run the query without stable rankings or totals.',
+    'Find words by meaning, sound, spelling, or English lexical relations. Supply at least one hard constraint. All apply together, including repeated relations. Topics only affect ranking. Context hints may filter spelling-only searches when the pattern alone matches at least 1000 entries. Spanish supports meaning, sound, and spelling. Local filters apply before paging. Empty results succeed. Offsets fetch fresh rankings without a snapshot or corpus total.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
       ...searchInputFields,
-      means_like: meansLikeSchema,
+      means_like: meansLikeSchema.describe(
+        'Related meaning, at most 500 characters. Blank means unset. If a Spanish phrase has no matches, try one word.',
+      ),
       spelled_like: spelledLikeSchema,
       sounds_like: z
         .string()
@@ -48,7 +51,7 @@ export const findWordsTool = tool('datamuse_find_words', {
               relation: relationSchema.describe(
                 'Named relation; use datamuse_list_reference topic=relations for direction.',
               ),
-              word: wordSchema,
+              word: relationWordSchema,
             })
             .strict()
             .describe('One relation constraint, conjoined with every other constraint.'),
@@ -69,18 +72,20 @@ export const findWordsTool = tool('datamuse_find_words', {
         .max(200)
         .optional()
         .describe(
-          'Single word preceding a result: reorders results with other hard constraints, may filter broad spelling-only queries to words observed after it; blank means unset.',
+          'Preceding word. Reranks results and may restrict spelling-only searches to observed neighbors when the pattern alone matches at least 1000 entries. Blank means unset.',
         ),
       right_context: z
         .string()
         .max(200)
         .optional()
         .describe(
-          'Single word following a result: reorders results with other hard constraints, may filter broad spelling-only queries to words observed before it; blank means unset.',
+          'Following word. Reranks results and may restrict spelling-only searches to observed neighbors when the pattern alone matches at least 1000 entries. Blank means unset.',
         ),
       vocabulary: vocabularySchema
         .default('en')
-        .describe('English or Spanish; all relations require English.'),
+        .describe(
+          'English or Spanish. All relations require English. For Spanish, check accents and ñ or use spelled_like for suggestions.',
+        ),
     })
     .strict(),
   output: searchOutputSchema,
@@ -193,21 +198,42 @@ export const findWordsTool = tool('datamuse_find_words', {
     {
       reason: 'invalid_context_hint',
       code: JsonRpcErrorCode.ValidationError,
+      // The diagnostic quotes caller input. Keep it out of default server logs.
+      severity: 'debug',
       when: 'A context hint or topic is not a single word.',
       recovery:
         "Call datamuse_list_reference with topic='combinations', then re-run datamuse_find_words with single-word context hints and topic entries.",
     },
   ],
   async handler(input, ctx) {
-    const topics = input.topics?.map((entry) => entry.trim()).filter(Boolean) ?? [];
-    const means_like = optionalText(input.means_like);
-    const sounds_like = optionalText(input.sounds_like);
-    const spelled_like = optionalText(input.spelled_like);
-    const left_context = optionalText(input.left_context);
-    const right_context = optionalText(input.right_context);
+    const { vocabulary } = input;
+    const invalid: string[] = [];
+    function hint(path: string, value: string | undefined) {
+      const word = optionalText(value, vocabulary);
+      if (word && /[\s,]/u.test(word)) invalid.push(`${path}=${JSON.stringify(value)}`);
+      return word;
+    }
+    const left_context = hint('left_context', input.left_context);
+    const right_context = hint('right_context', input.right_context);
+    const topics: string[] = [];
+    for (const [index, entry] of (input.topics ?? []).entries()) {
+      const topic = hint(`topics[${index}]`, entry);
+      if (topic) topics.push(topic);
+    }
+    if (invalid.length) {
+      throw ctx.fail(
+        'invalid_context_hint',
+        `Use a single word without commas for each hint. Invalid entries: ${invalid.join(', ')}.`,
+        undefined,
+        { literals: invalid },
+      );
+    }
+    const means_like = optionalText(input.means_like, vocabulary);
+    const sounds_like = optionalText(input.sounds_like, vocabulary);
+    const spelled_like = optionalText(input.spelled_like, vocabulary, 'spelled_like');
     const query: DatamuseQuery = {
       ...searchControls(input),
-      vocabulary: input.vocabulary,
+      vocabulary,
       ...(means_like ? { means_like } : {}),
       ...(sounds_like ? { sounds_like } : {}),
       ...(spelled_like ? { spelled_like } : {}),
@@ -215,15 +241,14 @@ export const findWordsTool = tool('datamuse_find_words', {
       ...(right_context ? { right_context } : {}),
       ...(topics.length ? { topics } : {}),
       ...(input.relations?.length
-        ? { relations: input.relations.map((entry) => ({ ...entry, word: entry.word.trim() })) }
+        ? {
+            relations: input.relations.map(({ relation, word }) => ({
+              relation,
+              word: normalizeLexical(word, vocabulary),
+            })),
+          }
         : {}),
     };
-    if (
-      [query.left_context, query.right_context, ...topics].some(
-        (value) => value !== undefined && /[\s,]/u.test(value),
-      )
-    )
-      throw ctx.fail('invalid_context_hint');
     if (!query.means_like && !query.sounds_like && !query.spelled_like && !query.relations?.length)
       throw ctx.fail('missing_constraint');
     if (query.vocabulary === 'es' && query.relations?.length)
@@ -237,10 +262,10 @@ export const findWordsTool = tool('datamuse_find_words', {
         (query.left_context || query.right_context),
     );
     const emptyNotice = spellingOnlyWithContext
-      ? "No words matched the effective query. Datamuse may filter broad spelling-only queries when left_context or right_context is set. Re-run datamuse_find_words without context hints or adjust spelled_like; datamuse_list_reference with topic='combinations' explains alternatives."
+      ? "No words matched the effective query. Try adjusting spelled_like or consult datamuse_list_reference with topic='combinations'."
       : "No words matched the effective query. Re-run datamuse_find_words with fewer hard constraints or a broader spelled_like pattern; datamuse_list_reference with topic='combinations' explains alternatives.";
     const contextNotice = spellingOnlyWithContext
-      ? 'Datamuse may filter broad spelling-only queries when left_context or right_context is set. Re-run datamuse_find_words without context hints to drop that filter.'
+      ? 'Datamuse may filter broad spelling-only queries to observed neighbors of left_context or right_context if the pattern alone matches at least 1000 entries. Re-run datamuse_find_words without context hints to recover possible matches. Changing the page size cannot recover them.'
       : undefined;
     const page = selectSearchPage(
       query,

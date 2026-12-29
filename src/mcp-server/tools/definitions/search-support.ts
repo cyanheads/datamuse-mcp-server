@@ -3,23 +3,36 @@
  * @module mcp-server/tools/definitions/search-support
  */
 import { z } from '@cyanheads/mcp-ts-core';
+import {
+  emptySearchNotice,
+  isQueryEcho,
+  normalizeLexical,
+} from '../../../services/datamuse/lexical.js';
 import { renderJson } from '../../../services/datamuse/serialization.js';
 import {
   type DatamuseQuery,
   metadataOptions,
   type SearchToolName,
+  searchFilters,
+  type searchInputFields,
+  targetRelation,
   type WordResult,
 } from '../../../services/datamuse/types.js';
 
-/** Treat blank optional lexical values as absent without changing interior text. */
-export function optionalText(value: string | undefined): string | undefined {
-  return value?.trim() || undefined;
+/** Omit blank constraints after applying the vocabulary's spelling rules. */
+export function optionalText(
+  value: string | undefined,
+  vocabulary: DatamuseQuery['vocabulary'],
+  field?: 'spelled_like',
+): string | undefined {
+  return value ? normalizeLexical(value, vocabulary, field) || undefined : undefined;
 }
 
 /** Shared success context, populated for every successful search. */
 export const searchEnrichment = {
   effectiveQuery: z
     .object({
+      ...searchFilters,
       limit: z.number().describe('Resolved result cap.'),
       requestedLimit: z
         .number()
@@ -28,6 +41,12 @@ export const searchEnrichment = {
         .describe('Original positive safe-integer limit when clamped above 1000.'),
       offset: z.number().int().min(0).max(999).describe('Best-effort starting row index.'),
       include_definitions: z.boolean().describe('Whether definitions were requested.'),
+      max_definitions: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe('Requested maximum definitions per word.'),
       include_pronunciation: z
         .boolean()
         .describe('Whether pronunciation was requested, including when implied by IPA.'),
@@ -38,6 +57,16 @@ export const searchEnrichment = {
     })
     .catchall(z.json())
     .describe('Normalized search inputs, relations, defaults, and metadata flags.'),
+  scannedCount: z
+    .number()
+    .int()
+    .nonnegative()
+    .describe('Candidates in this response before local filtering, excluding query echoes.'),
+  matchedCount: z
+    .number()
+    .int()
+    .nonnegative()
+    .describe('Candidates matching all filters before paging, limited to this response.'),
   returnedCount: z
     .number()
     .int()
@@ -45,7 +74,9 @@ export const searchEnrichment = {
     .describe('Number of returned words, not a total-match estimate.'),
   limitReached: z
     .boolean()
-    .describe('Whether the returned count equals the requested cap; more matches may exist.'),
+    .describe(
+      'Whether the returned count equals the effective limit, including on a full final page.',
+    ),
   nextOffset: z
     .number()
     .int()
@@ -53,7 +84,7 @@ export const searchEnrichment = {
     .max(999)
     .optional()
     .describe(
-      'Best-effort next row index within the API ceiling, when a full page ends below index 1000; not a stable cursor.',
+      'Next filtered index when this response contains more matches. Each call fetches fresh results.',
     ),
   notice: z
     .string()
@@ -67,19 +98,17 @@ export const searchEnrichmentTrailer = {
 };
 
 /** Normalize bounded search controls before arithmetic or network construction. */
-export function searchControls(input: {
-  limit: number;
-  offset: number;
-  include_definitions: boolean;
-  include_pronunciation: boolean;
-  include_ipa: boolean;
-}) {
+export function searchControls(input: z.infer<z.ZodObject<typeof searchInputFields>>) {
   return {
+    ...(input.syllables !== undefined ? { syllables: input.syllables } : {}),
+    ...(input.min_frequency !== undefined ? { min_frequency: input.min_frequency } : {}),
+    ...(input.part_of_speech ? { part_of_speech: input.part_of_speech } : {}),
     limit: Math.min(1000, input.limit),
     ...(input.limit > 1000 ? { requestedLimit: input.limit } : {}),
     offset: input.offset,
     include_definitions: input.include_definitions,
-    include_pronunciation: input.include_pronunciation || input.include_ipa,
+    ...(input.max_definitions !== undefined ? { max_definitions: input.max_definitions } : {}),
+    include_pronunciation: input.include_pronunciation,
     include_ipa: input.include_ipa,
   };
 }
@@ -87,6 +116,16 @@ export function searchControls(input: {
 /** Render the domain block identically for formatting and wire parity. */
 export function searchContent(result: { words: WordResult[] }) {
   return [{ type: 'text' as const, text: renderJson(result, 'Datamuse upstream word data') }];
+}
+
+const posTags = { noun: 'n', verb: 'v', adjective: 'adj', adverb: 'adv' } as const;
+const recognizedTags = new Set<string>(Object.values(posTags));
+
+function frequency(row: WordResult): number | undefined {
+  const tag = row.tags?.find((value) => /^f:\d+(?:\.\d+)?$/u.test(value));
+  if (!tag) return undefined;
+  const value = Number(tag.slice(2));
+  return Number.isFinite(value) ? value : undefined;
 }
 
 /** Select one complete page within the upstream ceiling and build search enrichment. */
@@ -100,8 +139,23 @@ export function selectSearchPage(
 ) {
   const offset = query.offset ?? 0;
   const limit = Math.min(1000, query.limit);
-  const fetchedCap = Math.min(1000, offset + limit);
-  const words = upstream.slice(offset, fetchedCap);
+  const relation = targetRelation(query, tool);
+  let target: WordResult | undefined;
+  let scannedCount = 0;
+  const matches = upstream.filter((row) => {
+    if (relation && row.tags?.includes('query')) {
+      if (!target && isQueryEcho(row, relation.word, query.vocabulary)) target = row;
+      return false;
+    }
+    scannedCount++;
+    if (query.syllables !== undefined && row.numSyllables !== query.syllables) return false;
+    if (query.part_of_speech && !row.tags?.includes(posTags[query.part_of_speech])) return false;
+    if (query.min_frequency === undefined) return true;
+    const reported = frequency(row);
+    return reported !== undefined && reported >= query.min_frequency;
+  });
+  const matchedCount = matches.length;
+  const words = matches.slice(offset, offset + limit);
   const count = words.length;
   const effectiveQuery = {
     ...query,
@@ -111,43 +165,64 @@ export function selectSearchPage(
   };
   const limitReached = count === limit;
   const notices: string[] = [];
-  if (count === 0 && offset > 0) {
+  if (scannedCount > 0 && matchedCount === 0) {
+    notices.push(
+      `None of the ${scannedCount} candidates matched all local filters. Relax or remove filters and start at offset=0.`,
+    );
+  } else if (count === 0 && offset > 0) {
     notices.push(
       'No rows were returned at this offset. Re-run with offset=0 or refine constraints; a short page does not establish exhaustion.',
     );
   } else if (count === 0) {
-    const phraseRelation = query.relations?.some(({ word }) => word.trim().split(/\s/u).length > 1);
+    notices.push(emptySearchNotice(query, tool, emptyNotice));
+    if (target && !target.tags?.some((tag) => recognizedTags.has(tag)) && !frequency(target)) {
+      notices.push(
+        'If you want to check the spelling, try datamuse_find_words with spelled_like for similar spellings.',
+      );
+    }
+  }
+  const atCeiling = upstream.length >= 1000;
+  const nearPhraseCeiling =
+    upstream.length >= 980 && query.means_like && /\s/u.test(query.means_like);
+  if (atCeiling) {
     notices.push(
-      phraseRelation
-        ? `No words matched the effective query. Phrase relations may have limited coverage. Try datamuse_find_words with means_like or sounds_like set to the phrase.${tool === 'datamuse_find_rhymes' ? ' For rhymes, explicitly try the final word as the target.' : ''} Inputs are not split or rewritten automatically.`
-        : emptyNotice,
+      'The API result ceiling of 1000 was reached. More matches may exist, with no continuation beyond index 999. Refine constraints with datamuse_find_words.',
     );
-  } else if (upstream.length >= 1000) {
+    if (relation && scannedCount < upstream.length) {
+      notices.push(
+        `The query echo occupies a slot, leaving up to 999 candidates. For up to 1000 candidates use datamuse_find_words with relations set to the same word and relation '${relation.relation}'.`,
+      );
+    }
+  } else if (nearPhraseCeiling) {
     notices.push(
-      'The API result ceiling of 1000 was reached; more matches may exist, but no continuation beyond index 999 is available. Refine constraints with datamuse_find_words.',
+      'This multiword means_like search may have reached the API ceiling. More matches may exist.',
     );
-  } else if (limitReached) {
-    notices.push(
-      `The requested result limit was reached; more matches may exist. Re-run ${tool} with a larger limit, up to 1000, or refine constraints with datamuse_find_words.`,
-    );
+  }
+  if (
+    (atCeiling || nearPhraseCeiling) &&
+    (query.syllables !== undefined || query.part_of_speech || query.min_frequency !== undefined)
+  ) {
+    notices.push('Local filters cover only the candidates in this response.');
   }
   if (query.requestedLimit !== undefined) {
     notices.push('The requested limit was clamped to an effective limit of 1000.');
   }
   const next = offset + count;
-  const nextOffset = count > 0 && next < 1000 && upstream.length >= fetchedCap ? next : undefined;
+  const nextOffset = next < matchedCount ? next : undefined;
   if (nextOffset !== undefined) {
     notices.push(
-      'Re-run with nextOffset as offset for best-effort navigation. Rankings may change; this is not a snapshot and a short page does not establish exhaustion.',
+      `The requested result limit was reached. Re-run ${tool} with nextOffset as offset for the next page. Rankings may change between requests.`,
     );
   }
-  if (extraNotice && !(count === 0 && offset === 0)) {
+  if (extraNotice) {
     notices.push(extraNotice);
   }
   return {
-    result: { words },
+    result: { words, ...(target ? { target } : {}) },
     enrichment: {
       effectiveQuery,
+      scannedCount,
+      matchedCount,
       returnedCount: count,
       limitReached,
       ...(nextOffset === undefined ? {} : { nextOffset }),

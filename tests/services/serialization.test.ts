@@ -26,21 +26,21 @@ describe('Datamuse serialization', () => {
     },
   );
 
-  it('clamps before addition and requests only the available upstream ceiling', () => {
-    for (const [offset, limit, expected] of [
-      [0, 20, 20],
-      [50, 20, 70],
-      [999, 20, 1000],
-      [999, Number.MAX_SAFE_INTEGER, 1000],
+  it('requests the same ranking window regardless of paging controls', () => {
+    for (const [offset, limit] of [
+      [0, 20],
+      [50, 20],
+      [999, 20],
+      [999, Number.MAX_SAFE_INTEGER],
     ] as const) {
       expect(
         buildSearchUrl({
           vocabulary: 'en',
           include_definitions: false,
           offset,
-          limit: limit!,
+          limit,
         }).searchParams.get('max'),
-      ).toBe(String(expected));
+      ).toBe('1000');
     }
   });
   it('round-trips nested unknown values and hostile Markdown without opening HTML or extra fences', () => {
@@ -133,7 +133,7 @@ describe('Datamuse serialization', () => {
         relations: [],
       }).searchParams,
     ]).toEqual([
-      ['max', '1'],
+      ['max', '1000'],
       ['md', 'psf'],
     ]);
   });

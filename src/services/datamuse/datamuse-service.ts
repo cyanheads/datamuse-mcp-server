@@ -10,18 +10,20 @@ import {
   serviceUnavailable,
 } from '@cyanheads/mcp-ts-core/errors';
 import { createPacer, fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import { isQueryEcho, normalizeLexical } from './lexical.js';
 import {
   type DatamuseQuery,
   metadataOptions,
   RELATION_CODES,
   type SearchToolName,
+  targetRelation,
   type WordResult,
   wordResultSchema,
 } from './types.js';
 
-/** Indexed lookup outcome; upstream rows remain complete and separate from caller input. */
+/** Indexed lookup outcome with separate caller spelling and returned metadata. */
 export type WordInfoOutcome =
-  | { index: number; input: string; status: 'success'; row: WordResult }
+  | { index: number; input: string; status: 'success'; row: WordResult; notice?: string }
   | { index: number; input: string; status: 'failure'; reason: string; recovery: string }
   | {
       index: number;
@@ -32,7 +34,10 @@ export type WordInfoOutcome =
     };
 
 /** Serialize only supported parameters against the immutable HTTPS endpoint. */
-export function buildSearchUrl(query: DatamuseQuery): URL {
+export function buildSearchUrl(
+  query: DatamuseQuery,
+  tool: SearchToolName = 'datamuse_find_words',
+): URL {
   const url = new URL('https://api.datamuse.com/words');
   const pairs = [
     ['ml', query.means_like],
@@ -46,10 +51,11 @@ export function buildSearchUrl(query: DatamuseQuery): URL {
     url.searchParams.append(`rel_${RELATION_CODES[entry.relation]}`, entry.word);
   if (query.topics?.length) url.searchParams.append('topics', query.topics.join(','));
   if (query.vocabulary === 'es') url.searchParams.append('v', 'es');
-  url.searchParams.append(
-    'max',
-    String(Math.min(1000, (query.offset ?? 0) + Math.min(1000, query.limit))),
-  );
+  // Datamuse can change the ranking itself when max changes between pages.
+  url.searchParams.append('max', tool === 'datamuse_get_word_info' ? '1' : '1000');
+  const target = targetRelation(query, tool);
+  if (target) url.searchParams.append('qe', `rel_${RELATION_CODES[target.relation]}`);
+  if (tool === 'datamuse_get_word_info') url.searchParams.append('qe', 'sp');
   const metadata = metadataOptions(query);
   url.searchParams.append('md', metadata.metadata);
   if (metadata.include_ipa) url.searchParams.append('ipa', '1');
@@ -129,15 +135,14 @@ export class DatamuseService {
     cooldown: { baseMs: 2000, maxMs: 60000 },
   });
 
-  /** Search, preserving every valid upstream row and field. */
+  /** Validate complete rows before applying a caller's definition limit, including query echoes. */
   async search(
     query: DatamuseQuery,
     ctx: Context,
     tool: SearchToolName,
-    request?: { echo: true; deadlineMs: number },
+    deadlineMs = 20000,
   ): Promise<{ words: WordResult[] }> {
-    const url = buildSearchUrl(query);
-    if (request) url.searchParams.set('qe', 'sp');
+    const url = buildSearchUrl(query, tool);
     try {
       const words = await withRetry(
         async ({ signal, remainingMs }) =>
@@ -171,6 +176,15 @@ export class DatamuseService {
                       code: issue.code,
                     })),
                   });
+                const cap = query.max_definitions;
+                if (cap !== undefined) {
+                  for (const row of parsed.data) {
+                    if (row.defs && row.defs.length > cap) {
+                      row.definitionCount = row.defs.length;
+                      row.defs.length = cap;
+                    }
+                  }
+                }
                 return parsed.data;
               } catch (error) {
                 throw safeError(error, tool, ctx.signal);
@@ -182,7 +196,7 @@ export class DatamuseService {
           maxRetries: 1,
           baseDelayMs: 1000,
           maxDelayMs: 5000,
-          deadlineMs: request?.deadlineMs ?? 20000,
+          deadlineMs,
           signal: ctx.signal,
           context: ctx,
           operation: 'datamuse.search',
@@ -207,7 +221,11 @@ export class DatamuseService {
     words: string[],
     options: Pick<
       DatamuseQuery,
-      'vocabulary' | 'include_definitions' | 'include_pronunciation' | 'include_ipa'
+      | 'vocabulary'
+      | 'include_definitions'
+      | 'max_definitions'
+      | 'include_pronunciation'
+      | 'include_ipa'
     >,
     ctx: Context,
   ): Promise<{ outcomes: WordInfoOutcome[] }> {
@@ -229,15 +247,14 @@ export class DatamuseService {
         continue;
       }
       try {
+        const target = normalizeLexical(input, options.vocabulary);
         const result = await this.search(
-          { ...options, spelled_like: input, limit: 1 },
+          { ...options, spelled_like: target, limit: 1 },
           ctx,
           'datamuse_get_word_info',
-          { echo: true, deadlineMs: remaining },
+          remaining,
         );
-        const row = result.words.find(
-          (row) => row.tags?.includes('query') && row.word.toLowerCase() === input.toLowerCase(),
-        );
+        const row = result.words.find((row) => isQueryEcho(row, target, options.vocabulary));
         if (!row)
           outcomes.push({
             index,
@@ -246,7 +263,19 @@ export class DatamuseService {
             reason: 'missing_query_echo',
             recovery: 'Check the supplied spelling and retry this word later.',
           });
-        else outcomes.push({ index, input, status: 'success', row });
+        else
+          outcomes.push({
+            index,
+            input,
+            status: 'success',
+            row,
+            ...(input.includes('*') || input.includes('?') || input.startsWith('//')
+              ? {
+                  notice:
+                    'This query echo describes the supplied text and may contain guessed metadata. Use datamuse_find_words.spelled_like to search for pattern matches.',
+                }
+              : {}),
+          });
       } catch (error) {
         if (
           ctx.signal.aborted ||

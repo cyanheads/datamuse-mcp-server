@@ -116,6 +116,35 @@ it.each([[], [{ word: 'correction', tags: ['query'] }], [{ word: 4 }]].map((raw)
     assertOutputParity(result);
   },
 );
+it('limits definitions on successful echoes without affecting sibling failures', async () => {
+  const fetch = vi.fn(async (url: URL) =>
+    Response.json(
+      url.searchParams.get('sp') === 'draw'
+        ? [{ word: 'draw', tags: ['query'], defs: ['a', 'b', 'c'] }]
+        : [],
+    ),
+  );
+  vi.stubGlobal('fetch', fetch);
+  const pending = runToolContract(getWordInfoTool, {
+    words: ['draw', 'miss'],
+    max_definitions: 2,
+    include_pronunciation: true,
+  });
+  await vi.advanceTimersByTimeAsync(1000);
+  const result = await pending;
+  expect(result.structuredContent).toMatchObject({
+    outcomes: [
+      {
+        status: 'success',
+        row: { word: 'draw', tags: ['query'], defs: ['a', 'b'], definitionCount: 3 },
+      },
+      { status: 'failure', reason: 'missing_query_echo' },
+    ],
+  });
+  expect(fetch.mock.calls.map(([url]) => url.searchParams.get('md'))).toEqual(['psfdr', 'psfdr']);
+  assertOutputParity(result);
+});
+
 it('rejects an unsupported vocabulary before network I/O', async () => {
   const fetch = vi.fn();
   vi.stubGlobal('fetch', fetch);

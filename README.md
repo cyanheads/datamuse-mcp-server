@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/datamuse-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/datamuse-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/datamuse-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.4.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/datamuse-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/datamuse-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/datamuse-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -45,10 +45,21 @@ The [Datamuse guide](./skills/datamuse-guide/SKILL.md) covers constrained search
 
 ## Capability reference
 
+All three searches return candidates in Datamuse order. For example, to find common two-syllable nouns beginning with **wr**, call `datamuse_find_words` with
+
+```json
+{"spelled_like":"wr*", "syllables":2, "min_frequency":10, "part_of_speech":"noun", "max_definitions":1}
+```
+
+`syllables` matches an exact count. `min_frequency` is inclusive, in occurrences per million words. `part_of_speech` matches any corresponding tag for `noun`, `verb`, `adjective` or `adverb`. All active filters apply before paging. A row needs a reported value for each filter, so even a minimum of zero excludes missing frequencies.
+
+Set `max_definitions` to a positive integer to request up to that many senses per word, including any target. Shortened rows give the original total in `definitionCount`. For every available definition, use `include_definitions: true` without a cap.
+
 ### `datamuse_find_rhymes` <sub>tool</sub>
 
 - Required `word`; `rhyme_type` is `exact` (default) or `near`, never blended; optional `means_like` and `spelled_like` narrow the same search. English only
-- Shared search controls: `limit` (default 20), `offset` (default 0), `include_definitions`, `include_pronunciation`, and `include_ipa` (metadata options default `false`). Rows carry whatever metadata Datamuse supplies
+- Rhymes and synonyms can return the input word’s own metadata as `target`, even on an empty page. Filters and offsets apply only to `words`. The echo takes one of 1,000 upstream slots. For up to 1,000 candidates, use the equivalent relation in `datamuse_find_words`.
+- For an empty accented English relation search, try the unaccented spelling separately. Check the meaning and sound before using it.
 
 ---
 
@@ -61,9 +72,11 @@ The [Datamuse guide](./skills/datamuse-guide/SKILL.md) covers constrained search
 
 ### `datamuse_find_words` <sub>tool</sub>
 
-- At least one of `means_like`, `sounds_like`, `spelled_like` (upstream spelling patterns), or up to 14 `relations: [{ relation, word }]`, all conjoined; repeated relations are kept. Up to five single-word `topics` affect ordering only; single-word `left_context` and `right_context` reorder results with other hard constraints and may filter broad spelling-only queries (in English or Spanish) to words observed beside the hint
-- Relations: `exact_rhyme`, `near_rhyme`, `synonyms`, `antonyms`, `broader`, `narrower`, `parts`, `wholes`, `nouns_modified_by`, `adjectives_describing`, `followers`, `predecessors`, `associated`, `homophones`, `consonant_match`; `datamuse_list_reference` gives their directions
-- `vocabulary` is `en` (default) or `es`; Spanish takes meaning, sound, and spelling constraints, not relations. Rejections are typed: `missing_constraint`, `unsupported_vocabulary_relation`, `invalid_context_hint`
+- Combine at least one of `means_like`, `sounds_like`, `spelled_like` or up to 14 `relations: [{ relation, word }]`. Every constraint applies. Repeated relations are kept.
+- Up to five single-word `topics` affect ordering only. Single-word `left_context` and `right_context` can restrict spelling-only searches to observed neighbors when the pattern alone matches at least 1,000 entries. Drop the hint to widen the search. Changing the page size cannot recover these rows. With other hard constraints, context affects ranking.
+- Choose from `exact_rhyme`, `near_rhyme`, `synonyms`, `antonyms`, `broader`, `narrower`, `parts`, `wholes`, `nouns_modified_by`, `adjectives_describing`, `followers`, `predecessors`, `associated`, `homophones` and `consonant_match`. See `datamuse_list_reference` for directions.
+- `vocabulary` defaults to `en`. Spanish (`es`) supports meaning, sound and spelling. Relations require English. If a Spanish meaning search comes up empty, try a single word, check accents and ñ, or use `spelled_like` to find candidate spellings.
+- Typed rejections include `missing_constraint`, `unsupported_vocabulary_relation` and `invalid_context_hint`. Invalid hints identify the fields and values to change.
 
 Spelling patterns are interpreted by Datamuse using supported [OneLook syntax](https://onelook.com/thesaurus/#patterns):
 
@@ -75,8 +88,15 @@ Spelling patterns are interpreted by Datamuse using supported [OneLook syntax](h
 | `*+abc` | Restrict letters to a, b, c; repetitions and spaces can occur |
 | `b????-e` | Five-character pattern excluding e |
 | `hipopatamus` | Similar spellings without wildcard syntax |
+| `b*,*d,?????` | Match every comma-separated pattern, as in `brood` |
+| `?????,*c*,*r*,*a*-eo` | Require c, r and a and exclude e and o, as in `crack` |
+| `//we???` | Rearrange w, e and three unknowns, as in `power` |
+| `re//teeprsn` | Keep a fixed prefix, as in `represent` |
+| `//blabrcs//e` | Keep a fixed suffix, as in `scrabble` |
 
-For anagrams, call `datamuse_find_words` with `{"spelled_like":"//listen"}`. `+letters` restricts allowed letters and `-letters` excludes them; neither requires every listed letter.
+Attach `+letters` or `-letters` to a pattern (`?????-eo`). A comma before the modifier starts a separate pattern. Neither modifier requires every listed letter.
+
+All four network tools trim lexical inputs, compose accents to NFC and convert no-break spaces to spaces. English curly apostrophes become straight. Spanish apostrophes stay intact. Typographic hyphens and en dashes become `-` except in `spelled_like`, where a minus can exclude letters.
 
 ---
 
@@ -84,9 +104,11 @@ For anagrams, call `datamuse_find_words` with `{"spelled_like":"//listen"}`. `+l
 
 Supply 1–100 nonblank `words`, each at most 200 characters. The first ten are processed sequentially through the shared request budget; later entries return `processing_cap`. One 20-second deadline includes all requests, retries and pacing. Completed results survive item failures; pending entries return `deadline_exceeded`. Caller cancellation stops the call.
 
-Set `vocabulary` to `en` (default) or `es` for the whole batch. The response includes the resolved `vocabulary`. The same `include_definitions`, `include_pronunciation`, and `include_ipa` options apply. Each indexed outcome contains trimmed caller `input` and either a complete raw `row`, a failure reason with recovery, or an unprocessed reason. Only a `query`-tagged echo matching the supplied spelling under Unicode lowercase is accepted: `Ice Cream` can return raw `row.word='ice cream'`, while corrections are never substituted. Missing metadata stays absent, and duplicates keep their indices. Lookup output is complete on both MCP surfaces without search paging.
+Set `vocabulary` to `en` (default) or `es` for the whole batch. The response includes the resolved vocabulary and one indexed outcome per input, including duplicates. Each outcome keeps the trimmed caller `input` alongside a `row`, a failure with recovery guidance, or a reason it went unprocessed. The same `include_definitions`, `max_definitions`, `include_pronunciation` and `include_ipa` controls apply. Lookup results need no paging.
 
-The `query` tag marks the supplied form, which can have guessed metadata. `spellcor:` tags are suggestions and can point to unrelated words. A reported `f:0.000000` applies to the exact form and can reflect limited corpus coverage. A missing `f:` tag leaves frequency unknown.
+A successful row requires the `query` tag and a normalized match under Unicode lowercase. The raw spelling can differ (`Ice Cream` → `ice cream`). Metadata may be guessed or absent. Missing fields stay absent. Suggestions in `spellcor:` can be unrelated and are never substituted. Lookups with `*`, `?` or leading `//` return the spelling’s echo when available. To search a pattern, use `datamuse_find_words` with `spelled_like`.
+
+Google Books Ngrams frequency (`f:`) covers the spelling across senses. Missing frequency is unknown. Hyphenated and accented English spellings often report `f:0.000000`, and accented forms can undercount syllables (`café` can report one). Compare spaced, closed or plain alternatives separately. They can also report zero or have a different meaning (`rosé` and `rose`). Accented Spanish spellings such as `corazón` can have nonzero frequencies. Part-of-speech tags run most common first, can be absent and may misclassify function words such as `of`.
 
 ### `datamuse_list_reference` <sub>tool</sub>
 
@@ -105,18 +127,18 @@ Datamuse-specific:
 
 Agent-friendly output:
 
-- Effective-query echo and honest caps: every search returns `effectiveQuery`, `returnedCount`, and `limitReached`, plus relevant notices and `nextOffset`. Positive safe-integer limits above 1000 are clamped with `requestedLimit` and effective `limit` echoed. Invalid integers reject before I/O
-- Whole-row navigation: `limit` (default 20, clamped to 1000) is the only page boundary, and `offset` accepts 0–999. Searches fetch `max=min(1000, offset+limit)` and return every complete row in `[offset, min(1000, offset+limit))` without a local byte cut; control response weight with `limit` and opt-in metadata flags. Full pages ending below index 1000 set `nextOffset`; re-run with `offset=nextOffset` when supplied. Rankings can change between calls, so offsets are best-effort navigation with possible duplicates or gaps, never snapshots, stable pagination, totals, or proof of exhaustion. No continuation beyond index 999
-- Phrase relation recovery: phrase targets stay accepted and unchanged. When a relation query returns empty, guidance explains limited phrase coverage and suggests `means_like` or `sounds_like`; rhyme guidance also suggests explicitly trying the final word
+- `effectiveQuery` shows normalized inputs and metadata flags. Each search requests `max=1000` so page size cannot change the upstream ranking window. `scannedCount` excludes target echoes, `matchedCount` counts candidates after filtering and `returnedCount` counts this page. The counts describe the fetched window only. A multiword `means_like` search can approach the ceiling even with fewer than 1,000 rows.
+- `limit` defaults to 20 and is the only page boundary. Positive safe integers above 1,000 are clamped with `requestedLimit` disclosed. `offset` defaults to 0 and accepts 0–999. Invalid integers fail before the request. A full page sets `limitReached`. Continue with `offset=nextOffset` only when supplied. Each page runs a fresh query.
+- Phrase targets stay intact. If an English relation search returns no candidates, try `means_like` or `sounds_like` with the phrase. For rhymes, consider its final word.
 - Optional pronunciation: `include_pronunciation` appends `r` to `md`; `include_ipa` implies pronunciation and adds `ipa=1`. Raw `pron:` and `ipa_pron:` tags may both occur. ARPAbet stress digits mean 0 unstressed, 1 primary, 2 secondary; pronunciations may be guessed, sense-dependent, or absent
-- Lossless rows: `word` plus whatever `score`, `numSyllables`, `tags`, `defs`, `defHeadword`, and other fields Datamuse sent, unchanged and in upstream order, identical in `structuredContent` and the fenced JSON text. `score` ranks results within one query only
-- Typed failures: declared reasons for access errors, rate limits (`upstream_rate_limited` and `pacer_shed`, with `retryAfter`), malformed upstream data, and invalid input, each with a recovery hint
+- Both `structuredContent` and fenced JSON preserve the selected rows in order, including raw `tags`, `defHeadword`, definition text and extra fields. Only an explicit `max_definitions` shortens `defs`. A `score` ranks results within one query.
+- Typed failures: declared reasons for access errors, rate limits (`upstream_rate_limited` and `pacer_shed`, with `retryAfter` in whole seconds when available), malformed upstream data, and invalid input, each with a recovery hint
 
 ### Access, privacy, and attribution
 
 Datamuse currently documents keyless access up to **100,000 requests per day** and asks customer-facing applications to contact it. It has announced that manually issued API keys will be required starting **February 1, 2027**. No key format is documented yet, so this server uses the keyless API, and access may be interrupted at the switch.
 
-Queries are sent to Datamuse, which keeps a temporary log of them until the end of the following day. Server payload logging and telemetry are optional; review their settings before sending sensitive text.
+Queries are sent to Datamuse, which keeps a temporary log until the end of the following day. Invalid context hints and topics are quoted in the error returned to the caller. Debug logs can include these rejected values. Check payload logging and telemetry settings before sending sensitive text.
 
 Word results and lexical metadata come from [Datamuse](https://www.datamuse.com/api/); see its documentation for data sources and attribution requirements. The Apache-2.0 license covers this server's code, not the upstream data.
 
@@ -176,7 +198,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-- **Clone and install** with [Bun 1.4.4](https://bun.sh/) or later and Node.js 24 or later:
+- **Clone and install** with [Bun 1.5.0](https://bun.sh/) or later and Node.js 24 or later:
 
   ```sh
   git clone https://github.com/cyanheads/datamuse-mcp-server.git

@@ -1,6 +1,6 @@
 # datamuse-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 20:21:07
+Generated on: 2026-12-29 04:07:51
 
 ```text
 datamuse-mcp-server/
@@ -135,7 +135,6 @@ datamuse-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -154,16 +153,19 @@ datamuse-mcp-server/
 │   ├── services/
 │   │   └── datamuse/
 │   │       ├── datamuse-service.ts
+│   │       ├── lexical.ts
 │   │       ├── serialization.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
 │   ├── services/
 │   │   ├── datamuse-service.test.ts
+│   │   ├── lexical.test.ts
 │   │   ├── serialization.test.ts
 │   │   └── word-info.test.ts
 │   └── tools/
 │       ├── get-word-info.tool.test.ts
+│       ├── lexical.test.ts
 │       ├── list-reference.tool.test.ts
 │       └── search-tools.test.ts
 ├── .dockerignore

@@ -6,7 +6,7 @@
 |:--|:--|:--|
 | `datamuse_find_rhymes` | Find exact or near rhymes, optionally constrained by meaning and spelling. Return available syllable counts, parts of speech, and frequency metadata. | `word`, `rhyme_type`, `means_like`, `spelled_like`, `limit` |
 | `datamuse_find_synonyms` | Find synonyms, antonyms, broader terms, or narrower terms. Preserve Datamuse's ranking and return available lexical metadata. | `word`, `relation`, `limit` |
-| `datamuse_find_words` | Find words by combined meaning, sound, spelling, and lexical relations. Topics affect ordering only; context hints reorder with other hard constraints and may filter broad spelling-only queries. | Named constraints, `relations`, context hints, `vocabulary`, `limit` |
+| `datamuse_find_words` | Combine hard constraints. Context can filter spelling-only results when the pattern alone has at least 1000 matches. | Named constraints, `relations`, context hints, `vocabulary`, filters, `limit` |
 | `datamuse_list_reference` | Explain supported relations, metadata, query combinations, and service limitations. | `topic` |
 | `datamuse_get_word_info` | Look up metadata for supplied spellings without substituting corrections. | `words`, `vocabulary`, definition/pronunciation flags |
 
@@ -31,20 +31,24 @@ Wrap the [Datamuse API](https://www.datamuse.com/api/) for writing, editing, wor
 - Default vocabulary is English; `es` selects Spanish. Relations, including rhymes, are documented for English only. General meaning/sound/spelling searches support both vocabularies.
 - Datamuse requests acknowledgment in public application documentation. Current terms do not state a non-commercial-only restriction, an AI-use prohibition, or a specific caching/redistribution license. This design performs live queries without building a mirror or retaining user data; it does not imply an unrestricted redistribution grant.
 - Current docs permit keyless use up to 100,000 requests/day, ask customer-facing applications to contact the provider, and announce required manually issued keys starting February 1, 2027. No future credential wire format is documented: implement no guessed key parameter, header, or key-request workflow. Future authentication requirements may interrupt service.
-- Datamuse says it temporarily logs queries until the end of the following day. Disclose that queries leave the MCP server. Server request logging should record operation/count/duration, not query text or returned definitions.
-- Upstream has no offset, cursor, total-match count, or continuation token. The server implements best-effort offsets by refetching a bounded prefix, without snapshots or stable pagination. Never infer exhaustion from a short response.
+- Datamuse temporarily logs queries until the end of the following day. Disclose that queries leave the MCP server. Keep query text and definitions out of routine request logs. The invalid context diagnostic quotes rejected values, so its error log uses debug severity.
+- Datamuse has no cursor, offset or total count. Use `max=1000` for all searches. A changing prefix can change which rows receive a high rank under topic, context and sound clues. Each page still fetches fresh data.
 
 ## Shared search contract
 
 ### Inputs and normalization
 
-Use JSON-Schema-serializable Zod schemas with descriptions on every field. Strip surrounding whitespace from lexical inputs; preserve interior spacing, case, accents, punctuation, and wildcard characters. Optional whitespace-only strings are unset and omitted upstream. Required `word` must be nonblank. Do not ASCII-fold, stem, lowercase words, remove punctuation, or reinterpret patterns. Enum values remain exact lowercase tokens; document their choices rather than fuzzy matching.
+Describe every field in JSON-Schema-serializable Zod. Trim lexical values, compose to NFC, replace U+00A0 and U+202F with spaces, and in English map U+2018, U+2019 and U+02BC to ASCII apostrophes. Map U+2010, U+2011 and U+2013 to ASCII hyphens except in search `spelled_like`, where a minus introduces exclusion syntax. Apply the rules to targets, relation entries, lexical constraints, context, topics and lookup words. Preserve case, accents, repeated interior spaces, em dashes and pattern operators. Leave optional blanks unset. Use a single nonblank diagnostic for required targets, including array entries. Advertise lowercase enum values. The framework accepts surrounding whitespace and unambiguous case variants.
 
 | Input | Type / default | Mapping and meaning |
 |:--|:--|:--|
 | `limit` | Positive safe integer; default 20 | Clamp to 1000 before arithmetic or URL construction; echo requested/effective limits when clamped |
-| `offset` | Integer 0–999; default 0 | Fetch `max=min(1000, offset+effective limit)` and select rows starting at offset |
-| `include_definitions` | Boolean; default false | Append `d` to metadata flags when true; potentially large, sense-dependent definitions |
+| `offset` | Integer 0–999, default 0 | Index into the filtered candidates |
+| `syllables` | Optional nonnegative integer | Exact `numSyllables` |
+| `min_frequency` | Optional nonnegative number | Inclusive minimum on the reported `f:` value |
+| `part_of_speech` | Optional noun, verb, adjective or adverb | Any corresponding tag (`n`, `v`, `adj`, `adv`) |
+| `include_definitions` | Boolean, default false | Add `d` to the metadata request |
+| `max_definitions` | Optional positive integer | Implies definitions, even over explicit false. Keep the first N per word. |
 | `include_pronunciation` | Boolean; default false | Append `r` to `md`; preserve raw ARPAbet tags |
 | `include_ipa` | Boolean; default false | Implies pronunciation and sends `ipa=1`; both ARPAbet and IPA tags can occur |
 | `means_like` | Optional string, at most 500 characters | `ml`; related meaning, not strict synonymy |
@@ -54,29 +58,33 @@ Word/relation targets and sound hints are at most 200 characters. These are requ
 
 ### Output, sparsity, and parity
 
-Every search tool returns the same flat object schema: `{ words: WordResult[] }`.
+All searches return `words`. The dedicated rhyme and synonym tools request `qe=rel_<code>` on the same call and can return a separate `target` on any page. Check the query tag and normalized spelling before accepting it. A tagged mismatch contributes no target or candidate. The general tool can take multiple relations and requests no echo.
 
 `WordResult` preserves upstream names and values: required `word: string`; optional finite `score: number`, nonnegative integer `numSyllables`, `tags: string[]`, `defs: string[]`, `defHeadword: string`. Permit and preserve additional JSON-valued upstream properties using a passthrough object, rather than stripping future metadata. A present field with an incompatible type is a malformed response, not permission to discard the row. Omitted fields remain omitted; never replace absence with zero, false, an empty array, or an inferred definition. Empty upstream arrays remain empty. Do not decode `defs` tabs into a lossy alternate representation.
 
-Always request `md=psf`; append `d` for definitions and `r` for resolved pronunciation without duplicates. `include_ipa` implies pronunciation and sends `ipa=1`; IPA alone upstream does not request pronunciation. Preserve raw `pron:` and `ipa_pron:` tags, including exact whitespace, alongside unknown tags such as `prop` and `results_type:…`. ARPAbet stress digits are 0 unstressed, 1 primary, and 2 secondary. Pronunciation is sense-dependent, may be guessed, and may be omitted. Reference documentation explains POS tags and `f:` frequency per million words; no derived numeric frequency is needed.
+Always request `md=psf`; append `d` for definitions and `r` for resolved pronunciation without duplicates. `include_ipa` implies pronunciation and sends `ipa=1`; IPA alone upstream does not request pronunciation. Preserve raw `pron:` and `ipa_pron:` tags, including exact whitespace, alongside unknown tags such as `prop` and `results_type:…`. ARPAbet stress digits are 0 unstressed, 1 primary, and 2 secondary. Pronunciation is sense-dependent, may be guessed, and may be omitted. Keep `f:` tags in the response. Read the numeric value only for filtering and recovery.
 
-Declare success context in `enrichment`, disjoint from `words`:
+Validate the entire response before applying `max_definitions` to candidates, targets and lookup echoes. Only shortened rows gain `definitionCount` with the original length. Preserve every selected string. Without the option, leave all lists intact.
+
+Declare success context in `enrichment`, separate from `words` and `target`.
 
 | Field | Required | Meaning |
 |:--|:--|:--|
 | `effectiveQuery` | Yes | Structured normalized inputs, resolved defaults, vocabulary, selected relation(s), metadata flags, and limit; no private request headers |
-| `returnedCount` | Yes | Exactly `words.length`; not a total-match estimate |
-| `limitReached` | Yes | `returnedCount === limit`; means more results may exist, never that they do |
-| `nextOffset` | No | `offset+returnedCount` when a full page ends below index 1000 |
-| `notice` | No | Empty-result recovery, cap disclosure, or context-hint caveat |
+| `scannedCount` | Yes | Fetched candidates excluding query echoes |
+| `matchedCount` | Yes | Candidates passing every active filter |
+| `returnedCount` | Yes | Exactly `words.length` |
+| `limitReached` | Yes | `returnedCount === limit`, including full final pages |
+| `nextOffset` | No | `offset + returnedCount` only when below `matchedCount` |
+| `notice` | No | Recovery, coverage, clamping, context and paging guidance |
 
-Use complete compact lossless JSON serialization for domain `format()` and structured-query enrichment rendering. Serialize with `JSON.stringify(value)`, then replace each literal backtick with the JSON escape `\u0060` and each literal `<` with `\u003c`. Wrap that encoded text in a fixed, unindented triple-backtick `json` fence, preceded by a server-authored label identifying upstream data. Parsing the code-block text recovers every original value, including tabs, CR/LF, Markdown delimiters, and unknown properties. Supply a custom `enrichmentTrailer.render` for `effectiveQuery` using the same encoding; scalar notices contain only server-authored text. Use the same serializer for static reference output.
+Use complete compact lossless JSON serialization for domain `format()` and structured-query enrichment rendering. Serialize with `JSON.stringify(value)`, then replace each literal backtick with the JSON escape `\u0060` and each literal `<` with `\u003c`. Wrap that encoded text in a fixed, unindented triple-backtick `json` fence, preceded by a server-authored label identifying upstream data. Parsing the code-block text recovers every original value, including tabs, CR/LF, Markdown delimiters, and unknown properties. Supply a custom `enrichmentTrailer.render` for `effectiveQuery` using the same encoding; quote caller-derived retry spellings safely. Use the same serializer for static reference output.
 
-`selectSearchPage` slices `[offset, min(1000, offset+limit))` without a local byte cap. `limit` (default 20, clamped to 1000) is the only page boundary; response weight stays controlled by `limit` and opt-in `include_definitions`, `include_pronunciation`, and `include_ipa` flags. Never split fields or strings. Re-running with `nextOffset` is best-effort: rankings may change and duplicate/gap-free traversal is not promised.
+Exclude echoes first. Apply filters in conjunction without reordering. Missing metadata cannot satisfy a requested filter. A reported zero can satisfy a zero minimum. Slice `[offset, offset + limit)` from the matches without a byte cut. No search filter changes the target or counts as a hard constraint.
 
-Full response: preserve every selected row and metadata field. Sparse response: missing metadata remains absent. A short response does not establish exhaustion. Empty response: `{ words: [] }`, `returnedCount: 0`, `limitReached: false`, effective query and recovery notice; no next offset. Malformed/truncated JSON, a non-array root, or one malformed row fails the whole query; do not turn malformed data into partial success.
+Only the raw response length determines coverage. At 1000 rows disclose the ceiling even on an empty filtered page. An echo occupies one slot, leaving at most 999 candidates. Offer the equivalent general relation search for up to 1000. Multiword `means_like` queries can return slightly fewer rows even when capped. At 980–999 describe possible limited coverage without asserting a total.
 
-When the limit is reached below 1000, name the actual tool in: “The requested result limit was reached; more matches may exist. Re-run <tool> with a larger limit, up to 1000, or refine constraints with datamuse_find_words.” When the fetched response reaches 1000, disclose the API ceiling and no continuation beyond index 999. Never suggest raising a limit already at its ceiling.
+Distinguish an offset past the end, filters removing all candidates and a source returning none. Report both counts on empty pages. Only the last case at offset zero earns lexical retries. For phrases retain limited-coverage guidance. For accented single-word English relation targets give the plain spelling to try, with a warning that meaning or pronunciation may change. Never substitute it. An echo lacking a recognizable part of speech and positive frequency can still have definitions. Suggest a spelling search without diagnosing a typo.
 
 `nextOffset` in `searchEnrichment` satisfies `capped-list-no-truncation`, so `devcheck.config.json` keeps `lint.truncationAllowlist` empty (`[]`). Contract tests cover empty, under-cap, capped, >64,000-byte uncut payloads, and offset-ceiling responses.
 
@@ -89,9 +97,9 @@ When the limit is reached below 1000, name the actual tool in: “The requested 
 | `word` | Required nonblank string | Target for selected rhyme relation |
 | `rhyme_type` | `exact` (default) or `near` | `rel_rhy` or `rel_nry` respectively; never blend results or silently fall back |
 | `means_like`, `spelled_like` | Shared optional constraints | `ml`, `sp`; combine in the same query |
-| `limit`, `include_definitions` | Shared | `max`, `md` |
+| `limit`, filters and metadata | Shared | Local paging and filtering, upstream `md` flags |
 
-Always English. Output is the shared search contract. Empty notice starts “No rhymes matched the effective query.” Append “Re-run datamuse_find_rhymes with rhyme_type='near'.” only for an exact-rhyme request; append “Re-run datamuse_find_rhymes with fewer means_like or spelled_like constraints.” only when either constraint was supplied. Always end “Call datamuse_list_reference with topic='combinations' for alternatives; datamuse_find_words with sounds_like set to the target explores similar sounds without requiring rhyme.” An already-near unconstrained request therefore gets a different, actionable route. Exact rhyme and near rhyme describe the upstream relation, not a guarantee of human poetic suitability.
+English only. For ordinary empty results suggest near rhymes only after an exact request, and fewer meaning or spelling constraints only when supplied. Offer `sounds_like` for looser matches. For a phrase consider the final word explicitly. Neither rhyme mode guarantees poetic suitability.
 
 Errors: shared network contracts below; no additional domain error. Required-word and numeric schema failures use framework `invalid_arguments`.
 
@@ -101,9 +109,9 @@ Errors: shared network contracts below; no additional domain error. Required-wor
 |:--|:--|:--|
 | `word` | Required nonblank string | Relation target |
 | `relation` | `synonyms` (default), `antonyms`, `broader`, `narrower` | `rel_syn`, `rel_ant`, `rel_spc`, `rel_gen` |
-| `limit`, `include_definitions` | Shared | `max`, `md` |
+| `limit`, filters and metadata | Shared | Local paging and filtering, upstream `md` flags |
 
-Always English. “Broader” returns direct hypernyms of the input; “narrower” returns direct hyponyms. Preserve upstream order; frequency metadata does not imply frequency sorting. Output is the shared contract. Empty notice: “No lexical alternatives matched the effective query. Try datamuse_find_words with means_like set to the same word for looser related meanings, or datamuse_list_reference with topic='relations'.”
+English only. Broader terms are direct hypernyms and narrower terms are direct hyponyms. Keep upstream order. On ordinary empty results, offer `means_like` for looser matches and the relations reference for direction.
 
 Errors: shared network contracts; no additional domain error.
 
@@ -115,9 +123,9 @@ Errors: shared network contracts; no additional domain error.
 | `sounds_like` | Optional string | `sl`; unfamiliar spellings use upstream pronunciation guesses |
 | `relations` | Optional array, at most 14 entries | Each strict `{ relation, word }` maps to its allowlisted `rel_*`; conjunction, not union. The entry cap bounds request size, not relation coverage: all 15 relation enums below are accepted, and repeats count toward 14. |
 | `topics` | Optional array of at most 5 nonblank single words | `topics`, comma joined; topic bias only |
-| `left_context`, `right_context` | Optional single-word strings | `lc`, `rc`; reorder with other hard constraints, may filter broad spelling-only queries (English and Spanish) to words observed beside the hint |
+| `left_context`, `right_context` | Optional single words | `lc`, `rc` can filter spelling-only queries with at least 1000 unhinted matches. Other hard constraints make them ranking hints. |
 | `vocabulary` | `en` (default), `es` | Omit `v` for `en`, `v=es` for Spanish |
-| `limit`, `include_definitions` | Shared | `max`, `md` |
+| `limit`, filters and metadata | Shared | Local paging and filtering, upstream `md` flags |
 
 `relations[].relation` uses these exact named enums; reference output includes the API codes for understanding, not as arbitrary request inputs:
 
@@ -135,7 +143,9 @@ Errors: shared network contracts; no additional domain error.
 
 Require at least one meaningful hard constraint (`means_like`, `sounds_like`, `spelled_like`, or nonempty `relations`). Context/topic hints alone are not a word-finding constraint. Accept any combination of supported hard constraints, including multiple relation entries; never locally infer that a conjunction is impossible. Relations with `vocabulary='es'` fail before network I/O because documented relation support is English only. Nonblank context/topic values containing whitespace or comma separators reject with the contract below rather than silently splitting an intended phrase; empty `topics` entries are omitted before the five-word bound is evaluated.
 
-Output: shared contract. Empty notice at `offset === 0`: when `spelled_like` is the only hard constraint and `left_context` or `right_context` is set, explain that Datamuse may filter broad spelling-only queries when context hints are set and advise re-running without them or adjusting `spelled_like`; otherwise use “No words matched the effective query. Re-run datamuse_find_words with fewer hard constraints or a broader spelled_like pattern; datamuse_list_reference with topic='combinations' explains alternatives.” On non-empty responses or `offset > 0` for spelling-only queries with `left_context` or `right_context`, append the calibrated caveat notice without duplicating it. Do not suggest removing `topics` or context hints combined with other hard constraints as though they were filters.
+Name all invalid hints, their values and original topic indices before sending the request. On spelling-only searches with context, mention possible filtering when the pattern matches at least 1000 entries in English or Spanish. A hinted response cannot establish the unhinted count. Offer removing context or adjusting the pattern. Compose the warning once with any page or filter guidance. Do not suggest dropping topics or context combined with another hard constraint to recover missing candidates.
+
+On an empty Spanish meaning search, offer one word for a phrase. For an unaccented single word append a reminder to check accents or ñ and try `spelled_like`. Keep these suggestions conditional.
 
 Additional errors:
 
@@ -147,9 +157,9 @@ Additional errors:
 
 ### datamuse_get_word_info
 
-Accept 1–100 nonblank `words`, each at most 200 characters, plus the shared definition/pronunciation flags. One vocabulary applies to the batch. English is the default, and Spanish adds `v=es` to every request. Trim surrounding whitespace and process the first ten entries sequentially, counting duplicates. Use `sp=<input>&qe=sp&max=1` through the existing pacer and bounded retry runner. One 20-second deadline spans every item, retry, body read and pacing wait; pass the remaining call budget to each query rather than restarting it.
+Accept 1–100 nonblank `words`, each at most 200 characters, plus the shared metadata options including `max_definitions`. One vocabulary applies to the batch. English is the default, and Spanish adds `v=es` to every request. Trim surrounding whitespace and process the first ten entries sequentially, counting duplicates. Use `sp=<normalized input>&qe=sp&max=1` through the existing pacer and bounded retry runner. One 20-second deadline spans every item, retry, body read and pacing wait; pass the remaining call budget to each query rather than restarting it.
 
-Return the resolved `vocabulary` and `outcomes` with one indexed entry per input. Success carries `index`, trimmed `input`, `status='success'`, and complete raw `row`. Require the `query` tag and equality after Unicode lowercase on input and upstream word; preserve case separately (`Ice Cream` → raw `ice cream`) and never normalize punctuation, accents or interior whitespace. Missing or mismatched echoes produce `status='failure'`, `reason='missing_query_echo'`, and recovery. Malformed responses and ordinary upstream failures produce a sanitized failure reason/recovery and allow later entries to run. `status='unprocessed'` uses `processing_cap` for indices ten onward or `deadline_exceeded` for unfinished eligible entries. Caller cancellation propagates the framework cancellation error and stops dispatch.
+Return the resolved `vocabulary` and `outcomes` with one indexed entry per input. Success carries `index`, trimmed `input`, `status='success'`, and `row` with the requested senses. Require the `query` tag and equality after normalizing and lowercasing both spellings. Preserve caller and upstream spellings separately. A successful lookup containing `*` or `?` or starting with `//` receives an outcome notice directing pattern searches to `datamuse_find_words.spelled_like`. Missing or mismatched echoes produce `status='failure'`, `reason='missing_query_echo'`, and recovery. Malformed responses and ordinary upstream failures produce a sanitized failure reason/recovery and allow later entries to run. `status='unprocessed'` uses `processing_cap` for indices ten onward or `deadline_exceeded` for unfinished eligible entries. Caller cancellation propagates the framework cancellation error and stops dispatch.
 
 Keep complete outcomes identical on both MCP surfaces, without search paging. The separate 100-input bound caps overflow echo text at 20,000 caller characters. Sparse/unknown metadata remains raw. This lookup exists separately from search because a spelling suggestion cannot establish metadata for the supplied spelling.
 
@@ -157,7 +167,9 @@ Keep complete outcomes identical on both MCP surfaces, without search paging. Th
 
 `topic`: enum `all` (default), `relations`, `metadata`, `combinations`, `limitations`. Return `{ topic, sections: [{ topic, text }] }`, all described and formatted completely with lossless JSON serialization. Bounded static content, no network call or pagination. No declared domain failures; invalid enum input is framework `invalid_arguments`.
 
-Include relation directions, phrase coverage guidance, metadata options and raw tag meanings, ARPAbet stress, frequency units, omitted/guessed metadata, and score caveats. Distinguish a reported zero for the exact form from an absent frequency tag. Treat `spellcor:` as a suggestion that can name an unrelated form. Document the supported upstream OneLook forms, including anagram call `datamuse_find_words` with `spelled_like='//listen'`, `c@t`, `s#@p`, `*+abc`, `b????-e`, and `hipopatamus`. `+letters` restricts and `-letters` excludes; neither requires every listed letter. Describe conjunction, `topics` ordering vs. context-hint filtering on broad spelling-only queries, English-only relations, empty success, `limit` as the only page boundary, best-effort offsets, attribution, and the access transition. Do not claim stable rankings or exhaustive dictionaries.
+Document relation directions, phrase coverage, metadata flags, stress, guesswork and score limits. Distinguish missing frequency from zero. Google Books Ngrams reports frequency across senses of a spelling. English hyphenated and accented forms often report zero and accented forms can undercount syllables. Check alternatives separately, since meaning can change. Accented Spanish forms can have nonzero frequency. Parts of speech run most common first and may be absent or unreliable for function words. A `spellcor:` suggestion can name an unrelated form.
+
+Include `//listen`, `c@t`, `s#@p`, `*+abc`, `b????-e`, `hipopatamus`, comma intersections (`b*,*d,?????`, `?????,*c*,*r*,*a*-eo`) and partial anagrams (`//we???`, `re//teeprsn`, `//blabrcs//e`). Attach modifiers to a pattern. Plus restricts letters and minus excludes them. Neither requires all letters. Cover combinations, paging, empty success, attribution and the key transition.
 
 ## Shared network errors and recovery
 
@@ -176,7 +188,7 @@ Declare these entries inline on each of the three search tools; use `thrownBy: '
 | `invalid_upstream_response` | `SerializationError` | Invalid JSON, wrong root/row/field shape | “Retry <tool> once later; if the same failure persists, report the request ID and use datamuse_list_reference with topic='limitations'.” |
 | `upstream_unexpected_status` | `InvalidRequest` | Unfollowed redirect or other non-success 4xx not listed above | “Call datamuse_list_reference with topic='limitations' and report the request ID; retry <tool> after the upstream request failure is resolved.” |
 
-Set retryable true for 429; false for malformed JSON and deterministic 4xx. Baseline `Timeout`, `ServiceUnavailable`, and `RequestCancelled` bubble with framework codes. Supply dynamic recovery for timeout/unavailability: “Retry <tool> later; call datamuse_list_reference with topic='limitations' for availability and quota guidance.” Cancellation has no retry recommendation because the caller stopped it. Keep request IDs and attempt counts provided by the framework. Error data includes status, reason, retryAfter when present, and schema issue paths; do not return raw HTML, arbitrary upstream error bodies, query-bearing URLs, secrets, or stacks. Use the helper's status mapping and sanitize captured body data at the service boundary, not by rewriting formatted responses.
+Set retryable true for 429; false for malformed JSON and deterministic 4xx. Baseline `Timeout`, `ServiceUnavailable`, and `RequestCancelled` bubble with framework codes. Supply dynamic recovery for timeout/unavailability: “Retry <tool> later; call datamuse_list_reference with topic='limitations' for availability and quota guidance.” Cancellation has no retry recommendation because the caller stopped it. Keep request IDs and attempt counts provided by the framework. Error data includes status, reason, `retryAfter` in whole seconds when present, and schema issue paths; do not return raw HTML, arbitrary upstream error bodies, query-bearing URLs, secrets, or stacks. Use the helper's status mapping and sanitize captured body data at the service boundary, not by rewriting formatted responses.
 
 ## Services and config
 

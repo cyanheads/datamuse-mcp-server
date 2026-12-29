@@ -54,12 +54,37 @@ describe('datamuse_list_reference', () => {
       '0 unstressed, 1 primary stress, and 2 secondary stress',
     );
     expect(data.sections[1]?.text).toContain('include_ipa implies pronunciation');
-    for (const pattern of ['//listen', 'c@t', 's#@p', '*+abc', 'b????-e', 'hipopatamus'])
+    for (const pattern of [
+      '//listen',
+      'c@t',
+      's#@p',
+      '*+abc',
+      'b????-e',
+      'hipopatamus',
+      'b*,*d,?????',
+      '?????,*c*,*r*,*a*-eo',
+      '//we???',
+      're//teeprsn',
+      '//blabrcs//e',
+    ])
       expect(data.sections[2]?.text).toContain(pattern);
     expect(data.sections[2]?.text).toContain('including y');
     expect(data.sections[2]?.text).toContain('neither requires every listed letter');
     expect(data.sections[2]?.text).toContain('topics influence ordering only');
-    expect(data.sections[2]?.text).toContain('may filter broad spelling-only queries');
+    expect(data.sections[2]?.text).toContain('at least 1000');
+    expect(data.sections[2]?.text).toContain('NFC');
+    expect(data.sections[2]?.text).toContain('Spanish');
+    expect(data.sections[0]?.text).toContain('accent');
+    expect(data.sections[0]?.text).toContain('target');
+    for (const field of [
+      'scannedCount',
+      'matchedCount',
+      'nextOffset',
+      'max=1000',
+      '999 candidates',
+    ])
+      expect(data.sections[3]?.text).toContain(field);
+    expect(data.sections[3]?.text).not.toContain('offset+effective limit');
     expect(data.sections[3]?.text).not.toContain('64,000');
     expect(data.sections[3]?.text).not.toContain('truncated');
     expect(data.sections[3]?.text).toContain('limit is the only page boundary');
@@ -73,9 +98,29 @@ describe('datamuse_list_reference', () => {
     expect(text).toContain('spellcor: tags are upstream spelling suggestions');
     expect(text).toContain('f:0.000000');
     expect(text).toContain('A missing f: tag leaves frequency unknown.');
+    for (const term of [
+      'max_definitions',
+      'definitionCount',
+      'Google Books Ngrams',
+      'hyphenated',
+      'café',
+      'spelled_like',
+      'most common first',
+    ])
+      expect(text).toContain(term);
   });
 
-  it.each([{ topic: 'unknown' }, { topic: 'ALL' }, { extra: true }])(
+  it.each(['ALL', '  MeTaDaTa  '])('normalizes topic %j on both surfaces', async (topic) => {
+    const result = await runToolContract(listReferenceTool, { topic } as { topic: 'all' });
+    const data = listReferenceTool.output.parse(result.structuredContent);
+    expect(data.topic).toBe(topic === 'ALL' ? 'all' : 'metadata');
+    expect(result.content).toContainEqual({
+      type: 'text',
+      text: expect.stringContaining(`"topic":"${data.topic}"`),
+    });
+  });
+
+  it.each([{ topic: 'unknown' }, { extra: true }])(
     'rejects invalid reference arguments %j on both surfaces',
     async (input) => {
       const result = await runToolContract(listReferenceTool, input as { topic: 'all' });

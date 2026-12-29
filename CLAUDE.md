@@ -2,9 +2,9 @@
 
 **Server:** datamuse-mcp-server
 **Version:** 0.4.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -48,11 +48,11 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 Five tools are registered in `src/index.ts`: `datamuse_find_rhymes`, `datamuse_find_synonyms`, `datamuse_find_words`, `datamuse_get_word_info`, and `datamuse_list_reference`. The framework serves the published skills. Read `docs/design.md` before changing the surface.
 
-`datamuse_get_word_info` calls the same paced service with query echo. Keep one indexed outcome per input (1–100), process the first ten sequentially under one 20-second deadline, and preserve partial successes. Match query-tagged echoes using Unicode lowercase only; retain trimmed input and raw upstream row separately. Caller cancellation remains a framework error. Lookup outcomes are complete, without search paging.
+`datamuse_get_word_info` requests `qe=sp&max=1` through the shared pacer. Keep one indexed outcome per input (1–100), process the first ten sequentially under one 20-second deadline, and preserve partial successes. Match query-tagged echoes by normalized spelling under Unicode lowercase. Keep the trimmed caller input separate from the upstream row. Caller cancellation remains a framework error. Lookup outcomes have no paging.
 
-Search handlers normalize lexical input, call `getDatamuseService().search(query, ctx, toolName)`, and pass its rows through `selectSearchPage`. Enrich with that page's context and return its selected rows. Use `find-words.tool.ts` as the complete example. Every search returns `{ words }` plus `effectiveQuery`, `returnedCount`, `limitReached`, optional `nextOffset`, and relevant notices.
+Use `lexical.ts` to normalize lexical inputs. Preserve Spanish apostrophes and typographic dashes in spelling patterns. Searches request `max=1000` independent of page size because Datamuse ranks within that window. Rhymes and synonyms request their own relation echo as an optional `target`. Keep echoes out of `words` and the candidate counts. Filter by syllables, minimum frequency and part of speech before slicing. Keep upstream order and apply `limit` as the only page boundary.
 
-Preserve upstream order, omitted metadata, raw tags and definitions, and additional JSON fields. Scores rank a single query; they are never confidence. Empty results succeed; no totals or stable pagination exist. `searchControls` resolves limits and pronunciation options; `selectSearchPage` slices `[offset, min(1000, offset + limit))` with `limit` as the only page boundary (no local byte cap). Offsets re-run upstream within indices 0–999 without claiming exhaustion. Use compact `renderJson` for complete fenced JSON on both domain and enrichment text surfaces. Never truncate or reinterpret upstream strings. Phrase relation inputs remain accepted; empty phrase queries get coverage guidance without automatic splitting.
+Return `effectiveQuery`, `scannedCount`, `matchedCount`, `returnedCount`, `limitReached`, relevant notices and `nextOffset` only while matches remain. Counts refer to this fetch. Preserve sparse metadata, raw tags, definition strings and extra fields. Only an explicit `max_definitions` shortens lists, with `definitionCount` on each affected row including targets and lookup echoes. Use compact `renderJson` for parity on both surfaces. Empty searches succeed. Never split a phrase or substitute a suggested spelling automatically.
 
 ### Server identity and lifecycle
 
@@ -134,6 +134,7 @@ src/
   index.ts
   services/datamuse/
     datamuse-service.ts
+    lexical.ts
     serialization.ts
     types.ts
   mcp-server/tools/definitions/
@@ -222,7 +223,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -299,7 +300,7 @@ import { getDatamuseService } from '@/services/datamuse/datamuse-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Declare regex and length constraints directly on read-only tools. The framework treats a rejected blank as unset when omission is valid. Keep the hard-constraint guard in `datamuse_find_words`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch

@@ -67,6 +67,8 @@ for (const { tool, input } of tools) {
         expect(result.isError).not.toBe(true);
         expect(result.structuredContent).toMatchObject({
           words,
+          scannedCount: count,
+          matchedCount: count,
           returnedCount: count,
           limitReached: count === limit,
           effectiveQuery: { limit, include_definitions: false, vocabulary: 'en', metadata: 'psf' },
@@ -76,19 +78,58 @@ for (const { tool, input } of tools) {
         expect(fences(result)).toContainEqual({ words });
         expect(fences(result)).toContainEqual(dataOf(result).effectiveQuery);
         const notice = dataOf(result).notice;
+        expect(dataOf(result)).not.toHaveProperty('nextOffset');
+        expect(textOf(result).replaceAll('**', '')).toContain(`scannedCount: ${count}`);
+        expect(textOf(result).replaceAll('**', '')).toContain(`matchedCount: ${count}`);
         expect(textOf(result).replaceAll('**', '')).toContain(`returnedCount: ${count}`);
         expect(textOf(result).replaceAll('**', '')).toContain(`limitReached: ${count === limit}`);
         if (count === 0) expect(notice).toEqual(expect.stringContaining('No '));
         else if (count === 1000) {
           expect(notice).toEqual(expect.stringContaining('no continuation'));
           expect(notice).not.toEqual(expect.stringContaining('larger limit'));
-        } else if (count === limit)
-          expect(notice).toEqual(expect.stringContaining(`Re-run ${tool.name}`));
-        else expect(notice).toBeUndefined();
+        } else expect(notice).toBeUndefined();
         if (notice) expect(textOf(result)).toContain(notice);
         expect(fetch).toHaveBeenCalledTimes(1);
       },
     );
+
+    it('caps only longer definition lists and combines the cap with IPA and offset', async () => {
+      const fetch = fakeJson([
+        { word: 'skipped' },
+        { word: 'read', defs: ['v\tfirst  ', 'n\tsecond'], defHeadword: 'read', future: 1 },
+        { word: 'short', defs: ['only'] },
+        { word: 'empty', defs: [] },
+        { word: 'missing' },
+      ]);
+      const result = await runToolContract(tool, {
+        ...input,
+        offset: 1,
+        max_definitions: 1,
+        include_definitions: false,
+        include_ipa: true,
+      });
+      const words = [
+        { word: 'read', defs: ['v\tfirst  '], definitionCount: 2, defHeadword: 'read', future: 1 },
+        { word: 'short', defs: ['only'] },
+        { word: 'empty', defs: [] },
+        { word: 'missing' },
+      ];
+      expect(dataOf(result)).toMatchObject({
+        words,
+        returnedCount: 4,
+        effectiveQuery: { max_definitions: 1, include_definitions: true, metadata: 'psfdr' },
+      });
+      expect(fences(result)).toContainEqual({ words });
+      expect(fences(result)).toContainEqual(dataOf(result).effectiveQuery);
+      expect(new URL(String(fetch.mock.calls[0]?.[0])).searchParams.get('md')).toBe('psfdr');
+    });
+
+    it.each([0, -1, 1.5])('rejects max_definitions=%s before fetching', async (max_definitions) => {
+      const fetch = fakeJson([]);
+      const result = await runToolContract(tool, { ...input, max_definitions });
+      assertFailure(result, JsonRpcErrorCode.InvalidParams, 'invalid_arguments');
+      expect(fetch).not.toHaveBeenCalled();
+    });
 
     it('preserves sparse rows and deep unknown data including adversarial Markdown on both surfaces', async () => {
       const words = [
@@ -204,8 +245,8 @@ for (const { tool, input } of tools) {
         words: [row],
         returnedCount: 1,
         limitReached: true,
-        nextOffset: 1,
       });
+      expect(dataOf(atCap)).not.toHaveProperty('nextOffset');
       expect(dataOf(atCap)).not.toHaveProperty('truncated');
       expect(dataOf(atCap).notice).not.toEqual(expect.stringContaining('oversized'));
       expect(fences(atCap)).toContainEqual({ words: [row] });
@@ -257,51 +298,53 @@ for (const { tool, input } of tools) {
       },
     );
 
-    it.each([undefined, '1', 'Mon, 19 Oct 2026 12:00:03 GMT'])(
-      'reports sanitized HTTP 429 with Retry-After %s',
-      async (retryAfter) => {
-        vi.useFakeTimers();
-        vi.setSystemTime(new Date('2026-10-19T12:00:00Z'));
-        const headers = new Headers({ 'X-Upstream': 'private-header' });
-        if (retryAfter !== undefined) headers.set('Retry-After', retryAfter);
-        const fetch = vi.fn(
-          async () =>
-            new Response('private-body https://example.test/private', {
-              status: 429,
-              statusText: 'private-status',
-              headers,
-            }),
-        );
-        vi.stubGlobal('fetch', fetch);
-        const pending = runToolContract(tool, input);
-        await vi.runAllTimersAsync();
-        const result = await pending;
-        const contract = tool.errors!.find((entry) => entry.reason === 'upstream_rate_limited')!;
-        assertFailure(
-          result,
-          JsonRpcErrorCode.RateLimited,
-          'upstream_rate_limited',
-          contract.recovery,
-        );
-        expect(result.structuredContent).toMatchObject({
-          error: {
-            message: 'Datamuse request could not be completed.',
-            data: { status: 429, retryAttempts: 2, retryable: true },
-          },
-        });
-        if (retryAfter === undefined) {
-          expect(result.structuredContent).not.toHaveProperty('error.data.retryAfter');
-          expect(textOf(result)).not.toContain('retry after ');
-        } else {
-          expect(result.structuredContent).toHaveProperty('error.data.retryAfter', retryAfter);
-          expect(textOf(result)).toContain(`retry after \`${retryAfter}\``);
-        }
-        expect(JSON.stringify(result)).not.toMatch(
-          /private-(?:body|header|status)|example\.test|api\.datamuse/,
-        );
-        expect(fetch).toHaveBeenCalledTimes(2);
-      },
-    );
+    it.each([
+      [undefined, undefined],
+      ['1', 1],
+      // The same HTTP date on the second response has elapsed during cooldown.
+      ['Mon, 19 Oct 2026 12:00:03 GMT', 0],
+    ] as const)('reports sanitized HTTP 429 with Retry-After %s', async (retryAfter, seconds) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-10-19T12:00:00Z'));
+      const headers = new Headers({ 'X-Upstream': 'private-header' });
+      if (retryAfter !== undefined) headers.set('Retry-After', retryAfter);
+      const fetch = vi.fn(
+        async () =>
+          new Response('private-body https://example.test/private', {
+            status: 429,
+            statusText: 'private-status',
+            headers,
+          }),
+      );
+      vi.stubGlobal('fetch', fetch);
+      const pending = runToolContract(tool, input);
+      await vi.runAllTimersAsync();
+      const result = await pending;
+      const contract = tool.errors!.find((entry) => entry.reason === 'upstream_rate_limited')!;
+      assertFailure(
+        result,
+        JsonRpcErrorCode.RateLimited,
+        'upstream_rate_limited',
+        contract.recovery,
+      );
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message: 'Datamuse request could not be completed.',
+          data: { status: 429, retryAttempts: 2, retryable: true },
+        },
+      });
+      if (seconds === undefined) {
+        expect(result.structuredContent).not.toHaveProperty('error.data.retryAfter');
+        expect(textOf(result)).not.toContain('retry after ');
+      } else {
+        expect(result.structuredContent).toHaveProperty('error.data.retryAfter', seconds);
+        expect(textOf(result)).toContain(`retry after ${seconds} s`);
+      }
+      expect(JSON.stringify(result)).not.toMatch(
+        /private-(?:body|header|status)|example\.test|api\.datamuse/,
+      );
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
 
     it('scrubs a transport error carrying pacer-like metadata', async () => {
       vi.stubGlobal(
@@ -368,7 +411,7 @@ for (const { tool, input } of tools) {
         error: { message, data: { retryAfter: 6 } },
       });
       expect(textOf(result)).toContain(message);
-      expect(textOf(result)).toContain('retry after 6');
+      expect(textOf(result)).toContain('retry after 6 s');
       expect(result.structuredContent).not.toHaveProperty('error.data.retryable');
       expect(result.structuredContent).not.toHaveProperty('error.data.shedKind');
       expect(contract).not.toHaveProperty('retryable');
@@ -438,6 +481,202 @@ for (const { tool, input } of tools) {
 }
 
 describe('search query semantics', () => {
+  it.each(tools)(
+    'filters before paging in $tool.name without forwarding filters',
+    async ({ tool, input }) => {
+      vi.useFakeTimers();
+      const filters = { syllables: 2, min_frequency: 10.25, part_of_speech: 'noun' as const };
+      const fetch = fakeJson([
+        { word: 'missing' },
+        { word: 'wrong meter', tags: ['n', 'f:20'], numSyllables: 1 },
+        { word: 'verb', tags: ['v', 'f:20'], numSyllables: 2 },
+        { word: 'writer', tags: ['v', 'n', 'f:10.25'], numSyllables: 2 },
+        { word: 'rare', tags: ['n', 'f:10.24'], numSyllables: 2 },
+        { word: 'reader', tags: ['n', 'f:20'], numSyllables: 2 },
+      ]);
+      for (const [offset, limit, expected] of [
+        [0, 1, ['writer']],
+        [1, 1, ['reader']],
+        [0, 2, ['writer', 'reader']],
+        [2, 1, []],
+      ] as const) {
+        const call = runToolContract(tool, { ...input, ...filters, limit, offset });
+        await vi.runAllTimersAsync();
+        const result = await call;
+        expect(dataOf(result)).toMatchObject({
+          scannedCount: 6,
+          matchedCount: 2,
+          returnedCount: expected.length,
+          effectiveQuery: filters,
+          words: expected.map((word) => ({ word })),
+        });
+        expect(fences(result)).toContainEqual({ words: dataOf(result).words });
+        expect(fences(result)).toContainEqual(dataOf(result).effectiveQuery);
+        expect(dataOf(result).nextOffset).toBe(offset === 0 && limit === 1 ? 1 : undefined);
+        if (offset === 2) expect(textOf(result)).toContain('offset=0');
+        expect(textOf(result)).not.toContain('spelled_like');
+      }
+      expect(fetch).toHaveBeenCalledTimes(4);
+      for (const [url] of fetch.mock.calls) {
+        const params = new URL(String(url)).searchParams;
+        expect(params.get('max')).toBe('1000');
+        for (const name of Object.keys(filters)) expect(params.has(name)).toBe(false);
+      }
+    },
+  );
+  it.each([
+    ['noun', 'n'],
+    ['verb', 'v'],
+    ['adjective', 'adj'],
+    ['adverb', 'adv'],
+  ] as const)(
+    'matches %s tags and distinguishes reported zero from sparse or malformed frequency',
+    async (part_of_speech, tag) => {
+      fakeJson([
+        { word: 'café', tags: [tag, 'f:0.000000'], numSyllables: 0 },
+        ...['', '1x', '1e3', '-1', 'Infinity', 'NaN', ' 1', '0x10', '1.2.3'].map((value) => ({
+          word: 'bad',
+          tags: [tag, `f:${value}`],
+          numSyllables: 0,
+        })),
+        { word: 'missing frequency', tags: [tag], numSyllables: 0 },
+        { word: 'missing count', tags: [tag, 'f:10'] },
+        { word: 'missing POS', tags: ['f:10'], numSyllables: 0 },
+      ]);
+      const result = await runToolContract(findWordsTool, {
+        spelled_like: 'c*',
+        vocabulary: 'es',
+        syllables: 0,
+        min_frequency: 0,
+        part_of_speech,
+      });
+      expect(dataOf(result).words).toEqual([
+        { word: 'café', tags: [tag, 'f:0.000000'], numSyllables: 0 },
+      ]);
+      expect(fences(result)).toContainEqual({ words: dataOf(result).words });
+    },
+  );
+  it.each([{ syllables: -1 }, { syllables: 1.5 }, { min_frequency: -0.1 }])(
+    'rejects invalid filters %j before I/O',
+    async (filters) => {
+      const fetch = fakeJson([]);
+      assertFailure(
+        await runToolContract(findWordsTool, { spelled_like: '*', ...filters }),
+        JsonRpcErrorCode.InvalidParams,
+        'invalid_arguments',
+      );
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+  it('rejects unsupported parts of speech', () => {
+    expect(
+      findWordsTool.input.safeParse({ spelled_like: '*', part_of_speech: 'pronoun' }).success,
+    ).toBe(false);
+  });
+  it.each([
+    [979, 'two words', false],
+    [980, 'two words', true],
+    [999, 'two words', true],
+    [999, 'word', false],
+    [1000, 'two words', false],
+  ] as const)(
+    'distinguishes a possible ceiling for %i rows and %s',
+    async (count, means_like, possible) => {
+      fakeJson(Array.from({ length: count }, () => ({ word: 'row' })));
+      const result = await runToolContract(findWordsTool, {
+        means_like,
+        syllables: 2,
+        limit: 1001,
+      });
+      expect(dataOf(result)).toMatchObject({
+        words: [],
+        scannedCount: count,
+        matchedCount: 0,
+        returnedCount: 0,
+      });
+      expect(textOf(result)).toContain('filters');
+      expect(textOf(result)).toContain('clamped');
+      expect(textOf(result).includes('may have reached')).toBe(possible);
+      expect(textOf(result).includes('Local filters cover only')).toBe(possible || count === 1000);
+      expect(textOf(result).includes('API result ceiling of 1000 was reached')).toBe(
+        count === 1000,
+      );
+    },
+  );
+  it('preserves a capped target across filtered pages, including beyond the end', async () => {
+    vi.useFakeTimers();
+    const target = { word: 'TEA', tags: ['query', 'ipa_pron:ti'], defs: ['a'], definitionCount: 2 };
+    fakeJson([
+      { word: 'sea', tags: ['n'] },
+      { word: 'TEA', tags: ['query', 'ipa_pron:ti'], defs: ['a', 'b'] },
+      ...Array.from({ length: 998 }, () => ({ word: 'sparse' })),
+    ]);
+    for (const offset of [0, 1]) {
+      const pending = runToolContract(findRhymesTool, {
+        word: ' tea ',
+        include_ipa: true,
+        max_definitions: 1,
+        offset,
+        part_of_speech: 'noun',
+      });
+      await vi.runAllTimersAsync();
+      const result = await pending;
+      const words = offset ? [] : [{ word: 'sea', tags: ['n'] }];
+      expect(dataOf(result)).toMatchObject({
+        words,
+        target,
+        scannedCount: 999,
+        matchedCount: 1,
+        returnedCount: words.length,
+      });
+      expect(fences(result)).toContainEqual({ words, target });
+      expect(textOf(result)).toContain('datamuse_find_words');
+      expect(textOf(result)).toContain('exact_rhyme');
+      expect(textOf(result)).toContain('999 candidates');
+      expect(textOf(result)).not.toContain('spelled_like');
+    }
+  });
+  it('discards mismatched tagged rows without replacing a target with a spelling suggestion', async () => {
+    fakeJson([{ word: 'typo', tags: ['query', 'spellcor:tea'] }, { word: 'tea' }]);
+    const result = await runToolContract(findSynonymsTool, { word: 'tea' });
+    expect(dataOf(result)).not.toHaveProperty('target');
+    expect(dataOf(result)).toMatchObject({ words: [{ word: 'tea' }], scannedCount: 1 });
+    expect(fences(result)).toContainEqual({ words: [{ word: 'tea' }] });
+  });
+  it.each([['query'], ['query', 'n'], ['query', 'f:0.001'], ['query', 'f:0.000000']])(
+    'calibrates spelling guidance for target tags %s %s',
+    async (...tags) => {
+      fakeJson([{ word: 'résumés', tags, defs: ['definition'] }]);
+      const result = await runToolContract(findSynonymsTool, {
+        word: 'résumés',
+        include_definitions: true,
+      });
+      expect(dataOf(result)).toMatchObject({
+        words: [],
+        target: { word: 'résumés', tags },
+        scannedCount: 0,
+        matchedCount: 0,
+      });
+      expect(fences(result)).toContainEqual({
+        words: [],
+        target: { word: 'résumés', tags, defs: ['definition'] },
+      });
+      expect(textOf(result).includes('spelled_like')).toBe(
+        tags.length === 1 || tags.includes('f:0.000000'),
+      );
+    },
+  );
+
+  it('keeps ordinary first results even when their spelling matches the target', async () => {
+    fakeJson([{ word: 'tea', tags: ['n'] }, { word: 'sea' }]);
+    const result = await runToolContract(findRhymesTool, { word: 'tea' });
+    expect(dataOf(result).words).toEqual([{ word: 'tea', tags: ['n'] }, { word: 'sea' }]);
+    expect(dataOf(result)).not.toHaveProperty('target');
+    expect(fences(result)).toContainEqual({
+      words: [{ word: 'tea', tags: ['n'] }, { word: 'sea' }],
+    });
+  });
+
   it('returns all rows up to limit even when serialized surfaces exceed 64,000 bytes', async () => {
     const words = Array.from({ length: 100 }, (_, index) => ({
       word: String(index),
@@ -459,8 +698,8 @@ describe('search query semantics', () => {
       words,
       returnedCount: 100,
       limitReached: true,
-      nextOffset: 100,
     });
+    expect(dataOf(result)).not.toHaveProperty('nextOffset');
     expect(dataOf(result)).not.toHaveProperty('truncated');
     expect(fences(result)).toContainEqual({ words });
     expect(fences(result)).toContainEqual(dataOf(result).effectiveQuery);
@@ -531,7 +770,7 @@ describe('search query semantics', () => {
       nextOffset: 4,
     });
     expect(dataOf(second)).not.toHaveProperty('truncated');
-    expect(new URL(String(fetch.mock.calls[1]?.[0])).searchParams.get('max')).toBe('4');
+    expect(new URL(String(fetch.mock.calls[1]?.[0])).searchParams.get('max')).toBe('1000');
     const last = await call(4);
     expect(dataOf(last)).toMatchObject({
       words: [words[4]],
@@ -609,6 +848,8 @@ describe('search query semantics', () => {
         expect(fetch).toHaveBeenCalledTimes(1);
         const notice = String(dataOf(result).notice);
         expect(notice).toContain('may filter broad spelling-only queries');
+        expect(notice).toContain('at least 1000');
+        expect(notice).toContain('observed');
         expect(notice).toContain('without context hints');
         expect(notice).toContain("topic='combinations'");
         expect(notice).not.toContain('fewer hard constraints');
@@ -632,6 +873,7 @@ describe('search query semantics', () => {
       });
       const notice = String(dataOf(result).notice);
       expect(notice).toContain('may filter broad spelling-only queries');
+      expect(notice).toContain('at least 1000');
       expect(notice).toContain('without context hints');
       expect(fences(result)).toContainEqual({ words: liveDrinkMatches });
       expect(textOf(result)).toContain(notice);
@@ -792,6 +1034,7 @@ describe('search query semantics', () => {
     expect(new URL(String(fetch.mock.calls[0]?.[0])).searchParams.get(`rel_${code}`)).toBe(
       'Target',
     );
+    expect(new URL(String(fetch.mock.calls[0]?.[0])).searchParams.has('qe')).toBe(false);
     expect(dataOf(result).effectiveQuery).toMatchObject({
       relations: [{ relation, word: 'Target' }],
     });
@@ -888,7 +1131,8 @@ describe('search query semantics', () => {
         ml: 'deep blue',
         sp: 't?*',
         md: 'psf',
-        max: '20',
+        max: '1000',
+        qe: rhyme_type === 'exact' ? 'rel_rhy' : 'rel_nry',
       });
       expect(dataOf(result).notice).toEqual(
         expect.stringContaining('fewer means_like or spelled_like'),
@@ -910,6 +1154,7 @@ describe('search query semantics', () => {
     expect(new URL(String(fetch.mock.calls[0]?.[0])).searchParams.get(`rel_${suffix}`)).toBe(
       'Tree',
     );
+    expect(new URL(String(fetch.mock.calls[0]?.[0])).searchParams.get('qe')).toBe(`rel_${suffix}`);
   });
 
   it('preserves repeated relations and all constraints without rewriting punctuation or accents', async () => {
@@ -982,6 +1227,10 @@ describe('search query semantics', () => {
 
   it.each([
     { input: { topics: ['one'] }, reason: 'missing_constraint' },
+    {
+      input: { syllables: 1, min_frequency: 0, part_of_speech: 'noun' },
+      reason: 'missing_constraint',
+    },
     {
       input: { means_like: ' ', relations: [], sounds_like: '', spelled_like: '\t' },
       reason: 'missing_constraint',

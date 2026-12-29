@@ -5,13 +5,14 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getDatamuseService } from '../../../services/datamuse/datamuse-service.js';
+import { normalizeLexical } from '../../../services/datamuse/lexical.js';
 import {
   type DatamuseQuery,
   meansLikeSchema,
+  relationOutputSchema,
+  relationWordSchema,
   searchInputFields,
-  searchOutputSchema,
   spelledLikeSchema,
-  wordSchema,
 } from '../../../services/datamuse/types.js';
 import {
   optionalText,
@@ -25,12 +26,12 @@ import {
 /** Find exact or near English rhymes, optionally constrained by meaning and spelling. */
 export const findRhymesTool = tool('datamuse_find_rhymes', {
   description:
-    'Find exact or near English rhymes, optionally constrained by meaning and spelling. Exact and near describe Datamuse relations, not poetic suitability. Empty results succeed. Best-effort offsets preserve upstream order; rankings may change between calls.',
+    'Find exact or near English rhymes, optionally constrained by meaning and spelling. The target metadata, when available, stays separate from filtered rhymes. Both rhyme modes preserve Datamuse order and can include poor poetic matches. Empty results succeed and rankings may change between calls.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
       ...searchInputFields,
-      word: wordSchema,
+      word: relationWordSchema,
       rhyme_type: z
         .enum(['exact', 'near'])
         .default('exact')
@@ -39,7 +40,7 @@ export const findRhymesTool = tool('datamuse_find_rhymes', {
       spelled_like: spelledLikeSchema,
     })
     .strict(),
-  output: searchOutputSchema,
+  output: relationOutputSchema,
   enrichment: searchEnrichment,
   enrichmentTrailer: searchEnrichmentTrailer,
   errors: [
@@ -134,8 +135,9 @@ export const findRhymesTool = tool('datamuse_find_rhymes', {
     },
   ],
   async handler(input, ctx) {
-    const means_like = optionalText(input.means_like);
-    const spelled_like = optionalText(input.spelled_like);
+    const word = normalizeLexical(input.word, 'en');
+    const means_like = optionalText(input.means_like, 'en');
+    const spelled_like = optionalText(input.spelled_like, 'en', 'spelled_like');
     const query: DatamuseQuery = {
       ...searchControls(input),
       vocabulary: 'en',
@@ -144,7 +146,7 @@ export const findRhymesTool = tool('datamuse_find_rhymes', {
       relations: [
         {
           relation: input.rhyme_type === 'exact' ? 'exact_rhyme' : 'near_rhyme',
-          word: input.word.trim(),
+          word,
         },
       ],
     };
@@ -160,7 +162,7 @@ export const findRhymesTool = tool('datamuse_find_rhymes', {
     ].join(' ');
     const result = await getDatamuseService().search(query, ctx, 'datamuse_find_rhymes');
     const page = selectSearchPage(query, result.words, 'datamuse_find_rhymes', emptyNotice, {
-      word: input.word.trim(),
+      word,
       rhyme_type: input.rhyme_type,
     });
     ctx.enrich(page.enrichment);

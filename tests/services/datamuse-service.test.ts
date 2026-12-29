@@ -47,16 +47,16 @@ afterEach(() => {
 });
 
 describe('Datamuse service response validation', () => {
-  it('fetches the bounded offset prefix without dropping metadata before tool selection', async () => {
+  it.each([
+    [0, 1],
+    [15, 5],
+    [990, Number.MAX_SAFE_INTEGER],
+  ])('fixes the ranking window at offset %i and limit %i', async (offset, limit) => {
     const words = [{ word: 'flower', tags: ['pron: F L AW1 ER0 ', 'ipa_pron:fɫˈaʊɝ'] }];
     const fetch = vi.fn().mockResolvedValue(Response.json(words));
     vi.stubGlobal('fetch', fetch);
     await expect(
-      service.search(
-        { ...query, offset: 990, limit: Number.MAX_SAFE_INTEGER, include_ipa: true },
-        createMockContext(),
-        tool,
-      ),
+      service.search({ ...query, offset, limit, include_ipa: true }, createMockContext(), tool),
     ).resolves.toEqual({ words });
     expect(
       Object.fromEntries(new URL(String(fetch.mock.calls[0]?.[0])).searchParams),
@@ -257,7 +257,7 @@ describe('pacing, Retry-After, deadlines, and cancellation', () => {
     vi.stubGlobal('fetch', fetch);
     await expect(service.search(query, createMockContext(), tool)).rejects.toMatchObject({
       code: JsonRpcErrorCode.RateLimited,
-      data: { reason: 'upstream_rate_limited', status: 429, retryAfter: '60', retryable: true },
+      data: { reason: 'upstream_rate_limited', status: 429, retryAfter: 60, retryable: true },
     });
     await vi.advanceTimersByTimeAsync(20000);
     expect(fetch).toHaveBeenCalledTimes(1);
@@ -423,7 +423,7 @@ describe('pacing, Retry-After, deadlines, and cancellation', () => {
     await vi.advanceTimersByTimeAsync(3000);
     expect(await pending).toMatchObject({
       code: JsonRpcErrorCode.RateLimited,
-      data: { reason: 'upstream_rate_limited', retryAfter: '1', retryAttempts: 2, retryable: true },
+      data: { reason: 'upstream_rate_limited', retryAfter: 1, retryAttempts: 2, retryable: true },
     });
     expect(fetch).toHaveBeenCalledTimes(2);
   });

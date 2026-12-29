@@ -6,16 +6,16 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { getDatamuseService } from '../../../services/datamuse/datamuse-service.js';
 import { renderJson } from '../../../services/datamuse/serialization.js';
 import {
+  returnedWordSchema,
   searchInputFields,
   vocabularySchema,
-  wordResultSchema,
   wordSchema,
 } from '../../../services/datamuse/types.js';
 
 /** Retrieve raw metadata for supplied words without substituting spelling corrections. */
 export const getWordInfoTool = tool('datamuse_get_word_info', {
   description:
-    'Look up syllables, frequency, optional definitions and pronunciation for supplied English or Spanish words or phrases. Accepts 1–100 inputs and processes the first ten sequentially within one 20-second deadline. Returns indexed outcomes for every input. The query tag marks the supplied form, which can have guessed metadata. spellcor: tags suggest other spellings that can name unrelated words. f:0.000000 can reflect limited corpus coverage. See datamuse_list_reference topic=metadata.',
+    'Look up syllables, frequency, optional definitions and pronunciation for English or Spanish words or phrases. Returns indexed outcomes for 1–100 inputs, processing the first ten sequentially within 20 seconds. The query tag marks the supplied form. Metadata may be guessed and spellcor: suggestions can be unrelated. Hyphenated and accented English spellings often report f:0.000000, and accented ones can undercount syllables. See datamuse_list_reference topic=metadata before comparing spellings.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
@@ -27,6 +27,7 @@ export const getWordInfoTool = tool('datamuse_get_word_info', {
           'Words or phrases in caller order; first ten are processed and the rest explicitly unprocessed.',
         ),
       include_definitions: searchInputFields.include_definitions,
+      max_definitions: searchInputFields.max_definitions,
       include_pronunciation: searchInputFields.include_pronunciation,
       include_ipa: searchInputFields.include_ipa,
       vocabulary: vocabularySchema.default('en').describe('Vocabulary for the whole lookup batch.'),
@@ -43,8 +44,14 @@ export const getWordInfoTool = tool('datamuse_get_word_info', {
                 index: z.number().int().describe('Zero-based input index.'),
                 input: z.string().describe('Trimmed caller spelling.'),
                 status: z.literal('success').describe('A matching query echo was returned.'),
-                row: wordResultSchema.describe(
-                  'Complete raw query-echo row with upstream spelling preserved.',
+                notice: z
+                  .string()
+                  .optional()
+                  .describe(
+                    'Pattern search guidance when the supplied text contains * or ? or starts with //.',
+                  ),
+                row: returnedWordSchema.describe(
+                  'Query-echo row with upstream spelling preserved and any requested definition cap applied.',
                 ),
               })
               .describe('Successful query-echo lookup.'),
@@ -78,12 +85,16 @@ export const getWordInfoTool = tool('datamuse_get_word_info', {
           .describe('Indexed outcome for one input.'),
       )
       .describe(
-        'One complete indexed outcome per supplied input; no rows or values are truncated.',
+        'One indexed outcome per input. Only max_definitions shortens a returned list of senses.',
       ),
   }),
   async handler(input, ctx) {
-    const { words, ...options } = input;
-    const result = await getDatamuseService().lookup(words, options, ctx);
+    const { words, max_definitions, ...options } = input;
+    const result = await getDatamuseService().lookup(
+      words,
+      max_definitions === undefined ? options : { ...options, max_definitions },
+      ctx,
+    );
     return { vocabulary: options.vocabulary, ...result };
   },
   format: (result) => [{ type: 'text', text: renderJson(result, 'Datamuse word information') }],

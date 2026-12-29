@@ -5,11 +5,12 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getDatamuseService } from '../../../services/datamuse/datamuse-service.js';
+import { normalizeLexical } from '../../../services/datamuse/lexical.js';
 import {
   type DatamuseQuery,
+  relationOutputSchema,
+  relationWordSchema,
   searchInputFields,
-  searchOutputSchema,
-  wordSchema,
 } from '../../../services/datamuse/types.js';
 import {
   searchContent,
@@ -22,19 +23,19 @@ import {
 /** Find English synonyms, antonyms, broader categories, or narrower kinds of a word. */
 export const findSynonymsTool = tool('datamuse_find_synonyms', {
   description:
-    'Find English synonyms, antonyms, broader categories, or narrower kinds of a word. Broader returns direct hypernyms and narrower returns direct hyponyms. Preserve Datamuse ranking; frequency metadata does not determine ordering. Empty results succeed; best-effort offsets re-run the query without stable rankings or totals.',
+    'Find English synonyms, antonyms, broader categories, or narrower kinds of a word. Broader returns direct hypernyms and narrower returns direct hyponyms. Filters keep Datamuse order without sorting by frequency. The target metadata, when available, stays separate from alternatives. Empty results succeed. Offsets fetch fresh rankings without a snapshot or corpus total.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
       ...searchInputFields,
-      word: wordSchema,
+      word: relationWordSchema,
       relation: z
         .enum(['synonyms', 'antonyms', 'broader', 'narrower'])
         .default('synonyms')
         .describe('Lexical relation; broader returns hypernyms and narrower returns hyponyms.'),
     })
     .strict(),
-  output: searchOutputSchema,
+  output: relationOutputSchema,
   enrichment: searchEnrichment,
   enrichmentTrailer: searchEnrichmentTrailer,
   errors: [
@@ -129,10 +130,11 @@ export const findSynonymsTool = tool('datamuse_find_synonyms', {
     },
   ],
   async handler(input, ctx) {
+    const word = normalizeLexical(input.word, 'en');
     const query: DatamuseQuery = {
       ...searchControls(input),
       vocabulary: 'en',
-      relations: [{ relation: input.relation, word: input.word.trim() }],
+      relations: [{ relation: input.relation, word }],
     };
     const result = await getDatamuseService().search(query, ctx, 'datamuse_find_synonyms');
     const page = selectSearchPage(
@@ -140,7 +142,7 @@ export const findSynonymsTool = tool('datamuse_find_synonyms', {
       result.words,
       'datamuse_find_synonyms',
       "No lexical alternatives matched the effective query. Try datamuse_find_words with means_like set to the same word for looser related meanings, or datamuse_list_reference with topic='relations'.",
-      { word: input.word.trim(), relation: input.relation },
+      { word, relation: input.relation },
     );
     ctx.enrich(page.enrichment);
     return page.result;
